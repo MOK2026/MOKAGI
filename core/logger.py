@@ -192,9 +192,16 @@ class WorkflowLogger:
 
 
     def _write_header(self):
-        import mokagi 
-        owner = mokagi._agent_config.get("MOK_ADMIN_NAME")# {owner}名稱
         """寫入日誌文件頭部"""
+        import mokagi
+        # 2026-11-09 稚：原本只取全局 _agent_config 且無預設值，多 agent／多會員並行時
+        # 常取不到 MOK_ADMIN_NAME → 表頭變成 **NoneID**（全系統 744 個日誌有 554 個中招）。
+        # 改走 contextvar 感知的 _resolve_agent_config()，並補預設值「用戶」。
+        try:
+            _cfg = mokagi._resolve_agent_config() or {}
+        except Exception:
+            _cfg = getattr(mokagi, "_agent_config", {}) or {}
+        owner = str(_cfg.get("MOK_ADMIN_NAME") or "").strip() or "用戶"
         with open(self.log_path, "w", encoding="utf-8") as f:
             f.write(f"# {self.agent_name} 執行日誌\n")
             f.write(f"**{owner}ID**: {self.user_id}\n")

@@ -50,6 +50,13 @@ GATE_DIR = os.environ.get("MOK_GATE_DIR", "/tmp/mok_global_gate")
 AGENT_GATE_DIR = os.environ.get("MOK_AGENT_GATE_DIR", "/tmp/mok_agent_gate")
 WAIT_SEC = float(os.environ.get("MOK_GATE_WAIT_SEC", "900") or 900)
 STALE_SEC = float(os.environ.get("MOK_GATE_STALE_SEC", "1800") or 1800)
+
+# [稚|2026-10-31|B] 槽位心跳：持有回合只要有進展就 touch 一次；冇進展就停止續命，
+# 讓卡死的回合不再永久佔住該 agent 的唯一名額（2026-10-31 卡 14 分鐘的真兇）。
+HEARTBEAT_SEC = max(1.0, float(os.environ.get("MOK_GATE_HEARTBEAT_SEC", "15") or 15))
+HEARTBEAT_MISS_SEC = max(30.0, float(os.environ.get("MOK_GATE_HEARTBEAT_MISS_SEC", "180") or 180))
+HB_STALE_SEC = max(120.0, HEARTBEAT_MISS_SEC * 2)
+_PROGRESS = {}
 STATS = {
     "acquired": 0, "timeout": 0, "released": 0, "reaped": 0,
     "agent_acquired": 0, "agent_timeout": 0, "agent_waited": 0, "agent_max_wait": 0.0,
@@ -62,17 +69,28 @@ def _safe_agent(name):
 
 
 def _reap_dir(d):
-    """回收 d 目錄下殭屍槽位：持有行程已死，或存在時間超過 STALE_SEC。"""
+    """回收 d 目錄下殭屍槽位：持有行程已死，或『無心跳』時間過長。
+
+    [稚|2026-10-31|B] 帶心跳的槽位（內容第 3 欄 hb）用 HB_STALE_SEC 判定；
+    舊格式沿用 STALE_SEC，行為與以前一致。
+    """
     now = time.time()
     for p in _glob.glob(os.path.join(d, "slot_*")):
+        hb_flag = False
         try:
             with open(p, "r") as f:
                 parts = f.read().split()
             pid = int(parts[0])
             ts = float(parts[1]) if len(parts) > 1 else 0.0
+            hb_flag = (len(parts) > 2 and parts[2] == "hb")
         except Exception:
             pid, ts = -1, 0.0
-        dead = (now - ts > STALE_SEC)
+        try:
+            last_hb = max(ts, os.stat(p).st_mtime)
+        except Exception:
+            last_hb = ts
+        limit = HB_STALE_SEC if hb_flag else STALE_SEC
+        dead = ((now - last_hb) > limit)
         if not dead and pid > 0:
             try:
                 os.kill(pid, 0)
@@ -88,6 +106,74 @@ def _reap_dir(d):
 
 def _reap():
     _reap_dir(GATE_DIR)
+
+
+def note_progress(agent=None, tag=""):
+    """[稚|2026-10-31|B] 回報一次「回合有進展」；agent 與全域計數都會加。"""
+    now = time.time()
+    keys = {"__all__"}
+    if agent:
+        keys.add(_safe_agent(agent))
+    for k in keys:
+        p = _PROGRESS.get(k)
+        if p is None:
+            p = _PROGRESS[k] = {"n": 0, "ts": now}
+        p["n"] += 1
+        p["ts"] = now
+
+
+def _progress_total(agent):
+    k = _safe_agent(agent) if agent else ""
+    if k and k != "__all__":
+        p = _PROGRESS.get(k)
+        if p is not None:
+            return int(p.get("n", 0))
+    return int((_PROGRESS.get("__all__") or {}).get("n", 0))
+
+
+def slot_touch(slot):
+    """更新槽位心跳時間（mtime）。"""
+    if not slot:
+        return False
+    try:
+        os.utime(slot, None)
+        return True
+    except Exception:
+        return False
+
+
+async def _heartbeat_loop(agent, slots, stop_event):
+    """[稚|2026-10-31|B] 回合心跳。
+
+    · 每 HEARTBEAT_SEC 看一次進度計數；有變 → touch 槽位（續命）。
+    · 連續 HEARTBEAT_MISS_SEC 冇進度 → 停止續命並記帳，槽位會在 HB_STALE_SEC 後被回收。
+    · 效果：「模型慢但一直有事件」不會被誤殺；「工具卡死」最多鎖該 agent 約
+      HEARTBEAT_MISS_SEC + HB_STALE_SEC 就自動解鎖（預設 180 + 360 秒）。
+    """
+    last_n = _progress_total(agent)
+    last_move = time.time()
+    while True:
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=HEARTBEAT_SEC)
+            return
+        except asyncio.TimeoutError:
+            pass
+        except Exception:
+            return
+        cur = _progress_total(agent)
+        now = time.time()
+        if cur != last_n:
+            last_n = cur
+            last_move = now
+            for s in slots:
+                slot_touch(s)
+            continue
+        idle = now - last_move
+        if idle >= HEARTBEAT_MISS_SEC:
+            STATS["heartbeat_stalled"] = STATS.get("heartbeat_stalled", 0) + 1
+            print("[gate] agent[%s] 已 %.0fs 無進度 → 停止心跳，槽位可被回收（tag=%s）"
+                  % (_safe_agent(agent), idle, "-"))
+            return
 
 
 def _acquire_in(d, n, timeout, prefix, label):
@@ -110,7 +196,7 @@ def _acquire_in(d, n, timeout, prefix, label):
             except Exception:
                 continue
             try:
-                os.write(fd, ("%d %f" % (os.getpid(), time.time())).encode())
+                os.write(fd, ("%d %f hb" % (os.getpid(), time.time())).encode())
             finally:
                 os.close(fd)
             STATS[prefix] += 1
@@ -206,6 +292,8 @@ async def gated(func, *args, **kwargs):
     """
     agent = _extract_agent(args, kwargs)
     slots = []
+    _hb_stop = None
+    _hb_task = None
     try:
         loop = asyncio.get_running_loop()
         if MODE == "per_agent" and agent:
@@ -220,7 +308,18 @@ async def gated(func, *args, **kwargs):
     except Exception:
         slots = []
     try:
+        # [稚|2026-10-31|B] 回合心跳：只在有進展時續命，卡死就不再保住名額
+        try:
+            _hb_stop = asyncio.Event()
+            _hb_task = asyncio.create_task(_heartbeat_loop(agent, slots, _hb_stop))
+        except Exception:
+            _hb_stop = _hb_task = None
         return await func(*args, **kwargs)
     finally:
+        try:
+            if _hb_task is not None:
+                _hb_task.cancel()
+        except Exception:
+            pass
         for s in slots:
             gate_release(s)

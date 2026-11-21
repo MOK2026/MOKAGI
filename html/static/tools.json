@@ -29,7 +29,8 @@
       "label": "mokagi 頻道清單",
       "panel": 1,
       "type": "iframe",
-      "page": "/static/page_index.html?scope=member&perm=1"
+      "adminOnly": true,
+      "page": "/report/indexPage/2026-10-19/自動歸位機制/out/page_index.html?scope=member&perm=1"
     },
     {
       "id": "search",
@@ -214,7 +215,8 @@
       "label": "短劇王",
       "panel": 1,
       "type": "iframe",
-      "page": "/report/影片女/短劇王/index.html"
+      "page": "/report/影片女/短劇王/index.html",
+      "adminOnly": true
     },
     {
       "id": "短劇王Veo",
@@ -222,7 +224,8 @@
       "label": "短劇王Veo",
       "panel": 1,
       "type": "iframe",
-      "page": "/veodrama/"
+      "page": "/veodrama/",
+      "adminOnly": true
     },
     {
       "id": "p3a-wallet",
@@ -270,7 +273,7 @@
       "panel": 1,
       "type": "iframe",
       "page": "/ask",
-      "adminOnly": true
+      "_note": "idx|2026-10-24 18:25(HK)|可見性改由 tools_perm.json 矩陣控制（free/pro/vip 可開）|移除寫死的 adminOnly"
     },
     {
       "id": "pm2面板",
@@ -289,6 +292,14 @@
       "type": "iframe",
       "page": "/report/mokagi說明/2026-10-18/cron總覽/index.html",
       "adminOnly": true
+    },
+    {
+      "id": "懶人包",
+      "icon": "🧾",
+      "label": "商戶懶人包",
+      "panel": 1,
+      "type": "iframe",
+      "page": "/report/賺錢王/2026-11-01/懶人包_無卡馳/index.html"
     }
   ]
 }

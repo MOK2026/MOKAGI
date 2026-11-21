@@ -472,6 +472,41 @@ def status_payload(sync_first=True, now=None):
 BALANCE_ALERT_USD = 3.0
 BALANCE_COOLDOWN = 6 * 3600
 _ALERT_STATE = os.path.join(HOME, "core", ".gpu_balance_alert.json")
+_ALERT_ENV_FILE = os.path.join(HOME, "skill", "vastai", ".env")
+_ALERT_LOG = os.path.join(HOME, "skill", "vastai", "logs", "balance_alert.log")
+
+
+def _balance_alert_enabled():
+    """VAST_BALANCE_ALERT 開關（2026-11-18 稚加）。
+
+    0/false/no/off → 唔發 TG；其餘或未設定 → 照舊發。
+    優先序：環境變數 > skill/vastai/.env > 預設開啟（向後兼容）。
+    注意：只靜音通知，餘額查詢、記帳、DB 寫入、web 帳單頁全部不受影響。
+    """
+    raw = os.environ.get("VAST_BALANCE_ALERT")
+    if raw is None:
+        raw = _read_env(_ALERT_ENV_FILE).get("VAST_BALANCE_ALERT")
+    if raw is None:
+        return True
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _log_suppressed(bal, now):
+    """靜音期間只寫本機 log，6 小時最多一行，唔洗版。"""
+    try:
+        state = _load_json(_ALERT_STATE)
+        last = _num(state.get("last_suppress_ts")) or 0.0
+        if now - last < BALANCE_COOLDOWN:
+            return
+        os.makedirs(os.path.dirname(_ALERT_LOG), exist_ok=True)
+        with open(_ALERT_LOG, "a", encoding="utf-8") as f:
+            f.write("[%s] SUPPRESSED VAST_BALANCE_ALERT=0，credit US$%.2f < 門檻 US$%.2f，已靜音未發 TG\n"
+                    % (time.strftime("%Y-%m-%d %H:%M:%S"), bal, BALANCE_ALERT_USD))
+        state["last_suppress_ts"] = now
+        with open(_ALERT_STATE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 def _tg_notify(text):
@@ -509,6 +544,9 @@ def _low_balance_alert(account, now=None):
                 os.remove(_ALERT_STATE)
             except Exception:
                 pass
+        return False
+    if not _balance_alert_enabled():
+        _log_suppressed(bal, now)
         return False
     state = _load_json(_ALERT_STATE)
     if now - (_num(state.get("last_ts")) or 0.0) < BALANCE_COOLDOWN:

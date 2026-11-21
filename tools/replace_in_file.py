@@ -89,9 +89,19 @@ async def handle_replace(args, chat_id: str = None, agent_config: Optional[Dict]
     if not chat_id:
         return "❌ 無法識別使用者身分。"
 
-    # 檢查管理員
-    admin_chat_id = agent_config.get("ADMIN_CHAT_ID", "")
-    is_admin = (str(chat_id) == str(admin_chat_id)) or (chat_id and not chat_id.isdigit())
+    # 檢查管理員（2026-10-31 稚 E5506：改用 owner_auth 唯一真相）
+    # 舊寫法 (chat_id and not chat_id.isdigit()) 把「所有非數字 id」當成管理員；
+    # 而網頁會員／訪客的 id 正是非數字（username / web_guest_*）→ 全員被誤判為 admin。
+    # 現改為 fail-closed：內部來源（system/cron/…）由 tool_policy.is_privileged 放行。
+    try:
+        from tool_policy import is_privileged as _is_privileged
+        is_admin = bool(_is_privileged(chat_id, agent_config))
+    except Exception:
+        try:
+            from owner_auth import is_admin_identity as _is_admin_identity
+            is_admin = bool(_is_admin_identity(chat_id, agent_config))
+        except Exception:
+            is_admin = False
     if not is_admin:
         # 檢查 MOK_ALLOWED_TOOLS 是否包含此工具
         allowed_str = agent_config.get("MOK_ALLOWED_TOOLS", "")

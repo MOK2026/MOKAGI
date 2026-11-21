@@ -372,9 +372,10 @@ async def autofix_run(
                             try:
                                 with open(fpath, 'r', encoding='utf-8') as f:
                                     content = f.read()
-                                    # 查找文件頭中的 NoneID（通常格式為 **NoneID**: <user_id>）
+                                    # 2026-11-09 稚：表頭標籤已修正為實際用戶名（如「主人ID」「用戶ID」），
+                                    # 舊碼硬編 NoneID 會永遠對不上 → 改為容忍任意短標籤，舊日誌仍可匹配。
                                     import re
-                                    match = re.search(r'\*\*NoneID\*\*:\s*(\S+)', content)
+                                    match = re.search(r'\*\*[^*\n]{0,20}?ID\*\*:\s*(\S+)', content)
                                     if match and match.group(1) == user_id:
                                         matched_log = fpath
                                         break

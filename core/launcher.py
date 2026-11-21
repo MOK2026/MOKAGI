@@ -35,6 +35,7 @@ def _env_flag_true(name: str, default: str = "0") -> bool:
 
 def log_with_prefix(prefix, line):
     line = line.rstrip('\n')
+    _launcher_log(prefix, line)  # [P0-1 2026-10-29 稚] 另寫一份時間戳正確的自建日誌；失敗即回舊行為
     print(f"{prefix} {line}", flush=True)
 
 # [E 2026-09-29 架] item3：每個 agent 獨立 log 目錄
@@ -65,6 +66,70 @@ def write_agent_log(prefix, line):
             pass  # [P0-3] 批次 flush 由 agent_log_writer 負責
     except Exception:
         pass
+
+
+# ===== [P0-1/P0-2/P0-3 2026-10-29 稚] 自建主日誌層：正確時間戳、雜訊抑制、錯誤分流、心跳自證 =====
+_LAUNCHER_LOG_DIR = PROJECT_DIR / "logs"
+_launcher_stats = {"lines": 0, "noise": 0, "errors": 0}
+_launcher_log_lock = threading.Lock()
+import agent_log_writer as _alwm  # 取權威 handle：輪替後會換新 fh，不可自行快取舊的
+
+
+def _is_noise_line(line):
+    """tqdm 進度條／空行判定：只影響自建日誌，不動 stdout 與該層既有行為。"""
+    if not line or not line.strip():
+        return True
+    if "\r" in line:
+        return True
+    if "it/s" in line or "rtf_avg" in line:
+        return True
+    if "%|" in line:
+        return True
+    return False
+
+
+def _log_fh(fn):
+    """取（或重建）該日誌檔的權威 handle；輪替後 _alwm._FHS 指向新檔。"""
+    fh = _alwm._FHS.get(fn)
+    if fh is None or getattr(fh, "closed", False):
+        try:
+            _LAUNCHER_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        fh = open(_LAUNCHER_LOG_DIR / fn, "a", encoding="utf-8")
+        _alwm._FHS[fn] = fh
+    return fh
+
+
+def _launcher_log(prefix, line):
+    """另寫一份到 logs/launcher.log 或 launcher_err.log（%Y-%m-%d %H:%M:%S 精確到秒）。"""
+    try:
+        if _is_noise_line(line):
+            _launcher_stats["noise"] += 1
+            return
+        is_err = ("[ERR]" in prefix) or ("STDERR" in prefix)
+        fn = "launcher_err.log" if is_err else "launcher.log"
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with _launcher_log_lock:
+            _alw(fn, _log_fh(fn), f"{ts} {prefix} {line.rstrip()}\n")
+        _launcher_stats["lines"] += 1
+        if is_err:
+            _launcher_stats["errors"] += 1
+    except Exception:
+        pass
+
+
+def _heartbeat_loop(interval=300):
+    """[P0-3] 心跳：完全無輸出時也能自證 launcher 活著，並自報已抑制多少雜訊。"""
+    while not stop_event.is_set():
+        try:
+            _launcher_log("[Launcher][HEARTBEAT]",
+                          "alive pid=%s procs=%d logged=%d noise_suppressed=%d errors=%d" % (
+                              os.getpid(), len(processes),
+                              _launcher_stats["lines"], _launcher_stats["noise"], _launcher_stats["errors"]))
+        except Exception:
+            pass
+        stop_event.wait(interval)
 
 
 def stream_reader(pipe, prefix, output_queue):
@@ -502,6 +567,10 @@ def main():
         print("啟動網頁界面失敗", flush=True)
 
     print(f"已啟動 {len(processes)} 個服務", flush=True)
+    # [P0-3 2026-10-29 稚] 啟動自證：即使之後再無輸出，也留下明確的存活起點
+    log_with_prefix("[Launcher]", "=== START pid=%s procs=%d ts=%s ===" % (
+        os.getpid(), len(processes), time.strftime("%Y-%m-%d %H:%M:%S")))
+    threading.Thread(target=_heartbeat_loop, args=(300,), name="launcher-heartbeat", daemon=True).start()
 
     def handle_output():
         while not stop_event.is_set():

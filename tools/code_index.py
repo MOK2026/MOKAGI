@@ -32,21 +32,13 @@ PLUGIN_INFO = {
     "tool_schema": {
         "name": "code_index",
         "description": (
-            "搜尋、查看和索引系統中的 Python/HTML 程式碼檔案。\n\n"
-            "支援的操作：\n"
-            "- **search**：搜尋程式碼，query 為關鍵詞，可選 n_results（預設 10）。\n"
-            "  範例：{\"action\":\"search\",\"query\":\"get_system_context\"}\n\n"
-            "- **rebuild**：重建索引，無需其他參數。\n"
-            "  範例：{\"action\":\"rebuild\"}\n\n"
-            "- **read_file**：讀取完整檔案，query 為檔案的絕對路徑。\n"
-            "  範例：{\"action\":\"read_file\",\"query\":\"/path/to/file.py\"}\n\n"
-            "- **get_chunk**：查看指定行範圍，query 為檔案路徑，start_line 和 end_line 為起止行號（行號從 1 開始）。\n"
-            "  範例：{\"action\":\"get_chunk\",\"query\":\"/path/to/file.py\",\"start_line\":329,\"end_line\":507}\n\n"
-            "- **debug_context**：為修 bug 自動收集相關上下文。\n"
-            "  參數：query 為錯誤訊息或函數名稱，depth 為遞迴深度（預設 1），n_results 為每層搜索結果數（預設 5）。\n"
-            "  範例：{\"action\":\"debug_context\",\"query\":\"save_pending_task failed\",\"depth\":1,\"n_results\":5}\n\n"
-            "【重要】debug_context 會自動搜索相關程式碼、讀取完整片段、並遞迴找出呼叫關係，產生一份結構化報告，"
-            "包含所有相關檔案路徑、行號和程式碼片段。非常適合用於定位和修復 bug。"
+            "搜尋、查看與索引系統中的 Python／HTML 程式碼。找檔案一律先用本工具，勿對 .mok 全樹 find/grep（會拖垮整機）。\n\n"
+            "動作：\n"
+            "- search：用關鍵詞搜程式碼，可選 n_results（預設 10）。\n"
+            "- read_file：讀完整檔案，query 為絕對路徑。\n"
+            "- get_chunk：讀指定行段，query 為路徑，另給 start_line／end_line（行號由 1 起）。\n"
+            "- rebuild：重建索引。\n"
+            "- debug_context：修 bug 時自動蒐集相關程式碼與呼叫關係，回結構化報告（query＝錯誤訊息或函數名，可選 depth／n_results）。"
         ),
         "parameters": {
             "type": "object",

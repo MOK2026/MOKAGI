@@ -27,6 +27,21 @@ ENV_PROFILE_DIR = "MOK_BROWSER_PROFILE_DIR"
 ENV_AGENT_NAME = "MOK_AGENT_NAME"
 DEFAULT_PROFILE_NAME = "default"
 
+# ------------------------------------------------------------------------------------ #
+# 租戶（會員）隔離 —— 2026-11-15 mokagi說明
+# 規則：一個會員 = 一個獨立 Chromium profile 目錄（tp__<tenant>），互不共用。
+#       管理員維持舊行為（侍女專屬 profile），確保現有 profile 與既有自動化零影響。
+# ------------------------------------------------------------------------------------ #
+ENV_TENANT = "MOK_TENANT"      # 環境變數：呼叫端租戶（會員）身分
+TENANT_PREFIX = "tp__"         # 租戶專屬 profile 目錄前綴：tp__<tenant>
+
+# 以下身分不建立持久 profile：
+#   訪客（一次過）→ 不落地，避免訪客之間互相污染
+#   系統內部來源（cron/system/…）→ 沒有會員主體
+_NON_TENANT_PREFIXES = ("web_guest_", "guest:")
+_INTERNAL_TENANTS = {"system", "cron", "scheduler", "internal", "local",
+                     "cli", "routine", "handoff", "workflow"}
+
 # 這些名稱視為無有效侍女名稱，一律回退 default。
 _INVALID_NAMES = ("", "?", "default", "助手", "none", "None", "null")
 
@@ -57,6 +72,54 @@ def agent_profile_name(agent_config=None) -> str:
     if not name:
         name = os.environ.get(ENV_AGENT_NAME, "")
     return safe_profile_name(name) or DEFAULT_PROFILE_NAME
+
+
+def normalize_tenant(value) -> str:
+    """把呼叫端身分正規化成 tenant（會員）名稱；非會員身分一律回傳空字串。
+
+    回空字串＝沿用舊的侍女／共用 profile 行為。回空的情況：
+      - 空字串／無效名稱
+      - 純數字（Telegram chat_id，不是會員帳號）
+      - 訪客（web_guest_* / guest:*）
+      - 系統內部來源（cron / system / handoff …）
+    """
+    v = str(value or "").strip()
+    if not v or v.isdigit():
+        return ""
+    if v.startswith(_NON_TENANT_PREFIXES):
+        return ""
+    if v.lower() in _INTERNAL_TENANTS:
+        return ""
+    return safe_profile_name(v)
+
+
+def is_admin_tenant(tenant) -> bool:
+    """是否為管理員身分。管理員沿用舊行為（侍女專屬 profile），不做租戶隔離。
+
+    判定單一真相：owner_auth.is_admin_identity（讀不到才退回名稱比對）。
+    """
+    t = str(tenant or "").strip()
+    if not t:
+        return False
+    if t.lower() in ("admin", "root"):
+        return True   # 名稱層硬判定：主人／root 永遠視為管理員
+    try:
+        import owner_auth
+        return bool(owner_auth.is_admin_identity(t))
+    except Exception:
+        return False
+
+
+def tenant_profile_name(tenant) -> str:
+    """回傳租戶專屬 profile 名稱（tp__<tenant>）；非會員身分回傳空字串。"""
+    t = normalize_tenant(tenant)
+    return (TENANT_PREFIX + t) if t else ""
+
+
+def tenant_profile_dir(tenant) -> str:
+    """回傳租戶專屬 profile 目錄的絕對路徑；非會員身分回傳空字串。"""
+    name = tenant_profile_name(tenant)
+    return os.path.join(PROFILES_ROOT, name) if name else ""
 
 
 def profiles_root() -> str:
@@ -104,13 +167,27 @@ def seed_profile(profile_dir: str) -> bool:
         return False
 
 
-def resolve_profile_dir(explicit=None, agent_config=None, seed=True) -> str:
+def resolve_profile_dir(explicit=None, agent_config=None, seed=True, tenant=None) -> str:
     """統一的 Chromium profile 目錄推導（全系統唯一入口）。
 
     explicit     : 呼叫端明確指定（絕對路徑，或純 profile 名稱；可為 None）
     agent_config : 呼叫端侍女設定（dict，含 MOK_AGENT_NAME）或 None
     seed         : 推導出侍女專屬 profile 且不存在時，是否自動複製種子
+    tenant       : 呼叫端租戶（會員）身分；非管理員會員一律使用自己的獨立 profile
     """
+    # 0. 租戶優先（2026-11-15 mokagi說明）：一個會員 = 一個獨立 profile。
+    #    刻意放在 explicit 之前 —— 會員即使傳 profile=wa，也一律導回自己的目錄，
+    #    否則會員就能讀到管理員／其他會員的登入狀態（跨會員洩漏）。
+    #    刻意不 seed —— browser_profile2 內含管理員登入狀態，複製給會員即洩漏；
+    #    會員 profile 一定是全新空白，登入由會員自己完成。
+    _raw = str(tenant or "").strip()
+    if _raw.startswith(_NON_TENANT_PREFIXES):
+        # 訪客：也給獨立目錄（寧願多一個空目錄，也不可回落到管理員共用 profile）
+        return os.path.join(PROFILES_ROOT, TENANT_PREFIX + safe_profile_name(_raw))
+    _t = normalize_tenant(tenant)
+    if _t and not is_admin_tenant(_t):
+        return os.path.join(PROFILES_ROOT, TENANT_PREFIX + _t)
+
     # 1. explicit（呼叫端明確指定）
     if explicit:
         explicit = str(explicit).strip()

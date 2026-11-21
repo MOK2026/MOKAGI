@@ -46,10 +46,16 @@
       'mok20260316ci@gmail.com',
       'https://wa.me/85264071181/',
       'https://i.meee.com.tw/atcX6QM.png',
-      'https://www.instagram.com/strangestoriesamazingfactshk/',
+      'https://www.instagram.com/mokagihk/',
       'https://line.me/ti/p/UlSPd7p9zh/',
-      'https://www.facebook.com/profile.php?id=61593603774378',
-      'https://www.linkedin.com/in/lingmei-mok/','https://github.com/MOK2026/MOKAGI/','https://xhslink.cn/m/4aEqI43LvsI','https://v.douyin.com/ZlFKhK7Y95A/','https://www.threads.com/@strangestoriesamazingfactshk','https://www.youtube.com/@mokagi2026','https://x.com/mokagi6407'
+      'https://www.facebook.com/mokagihk',
+      'https://www.linkedin.com/in/mokagi-ai/' /* 第6位 = LinkedIn：mokJsApi 用 /linkedin/i 判定，放其他網址會變 Telegram 圖示 */,
+      'https://github.com/MOK2026/MOKAGI/',
+      'https://xhslink.cn/m/4aEqI43LvsI',
+      'https://v.douyin.com/ZlFKhK7Y95A/',
+      'https://www.threads.com/@mokagi_see_all',
+      'https://www.youtube.com/@mokagihk',
+      'https://x.com/mokagi6407'
     ],
     revealSelectors: cfg.revealSelectors ||
       "section, .section, .hero, .card, .step, .ai-item, .news-item, .stat-card, .footer, h1, h2, h3, .section-title, .section-sub, .n-title, .news-title",
@@ -161,6 +167,30 @@
   }
 
   injectCSS(CSS_TEXT);
+
+  // ============================================================
+  // 1-b 客服視窗「chat 風格」主題（2026-10-30 春）
+  // 只注入一個 link 覆寫 api.js 產生的視覺外觀；
+  // 不動 api.js、不動任何資料流／事件／SSE／儲存／流程。
+  // 想還原舊樣式：window.MOK6407NAV = { chatTheme: false }
+  // ============================================================
+  (function injectChatTheme() {
+    if (cfg.chatTheme === false) return;
+    if (document.getElementById('mok-chat-theme')) return;
+    var _retried = false;
+    var l = document.createElement('link');
+    l.id = 'mok-chat-theme';
+    l.rel = 'stylesheet';
+    l.href = String(CONFIG.server || '').replace(/\/+$/, '') + '/static/Mok6407Nav/mok6407-chat-theme.css?v=20261031e';
+    l.onerror = function () {
+      if (_retried) return;
+      _retried = true;
+      try {
+        if (scriptEl && scriptEl.src) l.href = scriptEl.src.replace(/[^\/]*$/, '') + 'mok6407-chat-theme.css';
+      } catch (e) {}
+    };
+    (document.head || document.documentElement).appendChild(l);
+  })();
 
   // ============================================================
   // 2️⃣ 注入 HTML（語言切換器 + 佔位 samp + 聯絡列 + Google 翻譯）

@@ -5,7 +5,7 @@
 # 主要函數: handle_linkedin(args, chat_id, agent_config)
 # 依賴: 系統 python3 + playwright（已裝）
 # 實作: 在獨立執行緒內跑 sync Playwright，避免與 browser 工具的 asyncio 迴圈衝突。
-# 帳號: Google 帳號 mok20260316ci@gmail.com 登入（見 skill/linkedin）
+# 帳號: 以該 agent 房間 .<agent> 的 MOK_linkedin_ac 為準（未設則回退 MOK_gmail_ac）；見 skill/linkedin
 # 更新記錄: 20260914 - 初版 status/feed/post/profile
 #          20260917 - 改用侍女專屬 profile（依 agent_config.MOK_AGENT_NAME 推導）
 # ------------------------------------------------------------------------------------ #

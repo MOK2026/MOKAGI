@@ -95,10 +95,10 @@ do_clean(){
   done < <(ls -1t "$H/.mok/backups"/mok_backup_*.tar.gz 2>/dev/null)
 
   # b) ~/.cache 超過 N 天未動者（排除貴重模型快取）
-  local PROTECT=" huggingface modelscope whisper chroma "
+  local PROTECT=" huggingface modelscope whisper chroma ms-playwright playwright chromium "
   while IFS= read -r p; do
     [ -z "$p" ] && continue
-    local b; b=$(basename "$p")
+    local b; b=$(basename "$p"); if [ -L "$p" ]; then echo "- 略過 symlink .cache/$b → $(readlink -f "$p")（trash.sh 跟 realpath 會誤刪共用資產）" >> "$REPORT"; continue; fi; local rp; rp=$(readlink -f "$p"); case "$rp" in "$H/.mok/"*) echo "- 略過受保護區 .cache/$b → $rp" >> "$REPORT"; continue;; esac
     if [[ "$PROTECT" == *" $b "* ]]; then echo "- 略過保護項 .cache/$b" >> "$REPORT"; continue; fi
     if [ "$DRY_RUN" = 1 ]; then
       echo "- [dry] 回收 .cache/$b" >> "$REPORT"

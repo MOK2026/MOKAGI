@@ -43,6 +43,14 @@ try:
 except Exception:
     output_router = None
 try:
+    from llm_fallback import FallbackTrigger, try_fallback
+except Exception:  # 包底模組缺失時 fail-open，行為與加入前完全一致
+    class FallbackTrigger(Exception):
+        pass
+
+    async def try_fallback(msgs, reason=""):
+        return "", ""
+try:
     import fcntl
 except ImportError:  # Windows host compatibility
     import msvcrt
@@ -434,6 +442,51 @@ def _soul_gate_ok(agent_name: str, content: str) -> bool:
         return True
 
 
+# ── [泠 2026-11-15] 方案②：soul 檔「區塊標記」分層注入（主人 2026-11-15 指示）──
+# 用途：同一個 soul 檔內，把「只准 admin 看見」的段落用標記包住，對非 admin 自動剝除。
+# 語法：  <!-- MOK_SCOPE:admin -->  ...任意內容...  <!-- /MOK_SCOPE -->
+# 規則（全部向下兼容，任何例外一律回原樣、絕不拋錯）：
+#   1) 檔內無 MOK_SCOPE → 原樣回傳。全系統 96 個 agent 未加標記前＝零影響。
+#   2) is_external=False（admin／CLI／cron／uid 空）→ 原樣回傳，admin 逐字不變。
+#   3) 只剝 scope 含 admin 的區塊；scope 寫 public/all 者內容保留（語義用途）。
+#   4) 有開無閉 → 視為剝到檔尾（寧可少注入，不可外洩）。
+#   5) 剝除後做 3+ 連續空行壓縮，避免留下大片空白浪費 token。
+_MOK_SCOPE_OPEN_RE = re.compile(r"<!--\s*MOK_SCOPE:\s*([^>]*?)\s*-->", re.I)
+_MOK_SCOPE_CLOSE_RE = re.compile(r"<!--\s*/MOK_SCOPE\s*-->", re.I)
+
+
+def _soul_scope_filter(content: str, is_external: bool) -> str:
+    """依對話者身份剝除 soul 檔內的 MOK_SCOPE:admin 區塊（純字串處理）。"""
+    if not content or not is_external:
+        return content
+    try:
+        if "MOK_SCOPE" not in content:
+            return content
+        out = []
+        pos = 0
+        while True:
+            m = _MOK_SCOPE_OPEN_RE.search(content, pos)
+            if not m:
+                out.append(content[pos:])
+                break
+            out.append(content[pos:m.start()])     # 區塊前的正常內容
+            scope = m.group(1).strip().lower()
+            keep = ("admin" not in scope)          # 非 admin 範圍 → 內容保留
+            cm = _MOK_SCOPE_CLOSE_RE.search(content, m.end())
+            if cm:
+                seg = content[m.end():cm.start()]
+                out.append(seg if keep else "")
+                pos = cm.end()
+            else:
+                seg = content[m.end():]            # 未閉合 → 剝到檔尾
+                out.append(seg if keep else "")
+                pos = len(content)
+                break
+        return re.sub(r"\n{3,}", "\n\n", "".join(out))
+    except Exception:
+        return content
+
+
 def _strip_profile_dynamic(content: str) -> str:
     """剝除 soul 檔內的「動態近況」段（標題＋標記區塊）。記憶分庫用。"""
     if not content:
@@ -663,6 +716,12 @@ def get_system_context(agent_name: str, owner: str, owner_time: int=0, context_f
 
     # ===== 讀取 soul 目錄下所有文件 =====
     soul_dir = os.path.expanduser(f"{work_dir}/soul")
+    # [泠 2026-11-15] 方案②：soul 區塊標記分層。current_user 空／admin → False（逐字不變）；
+    # 訪客、會員 → True（僅剝除 MOK_SCOPE:admin 區塊）。無標記檔一律零影響。
+    try:
+        _scope_external = _caller_is_external(current_user)
+    except Exception:
+        _scope_external = False
     parts = []
     _exp_tail = None    # 稚 2026-10-05：EXP.md 殿後塊（做夢每日變動，移出可命中前綴）
     _tail_parts = []    # 稚 2026-10-05：殿後區（EXP.md / 產出位置），排在穩定塊之後
@@ -684,6 +743,9 @@ def get_system_context(agent_name: str, owner: str, owner_time: int=0, context_f
                         content = f.read().strip()
                         if not _soul_gate_ok(agent_name, content):
                             continue  # [P1-5] 條件注入：群組未命中 → 本檔不注入
+                        content = _soul_scope_filter(content, _scope_external)
+                        if not content.strip():
+                            continue  # [泠 2026-11-15] 方案②：整檔皆 admin 專屬 → 本檔不注入
                         content = _strip_profile_dynamic(content)
                         # 🔧 [稚 2026-10-07／P0-1] EXP.md 退出常駐：只注入「最近經驗標題索引」，
                         #     全文改由房間讀檔工具按需取 soul/EXP.md（省約 2.4k tokens/輪）。
@@ -746,7 +808,11 @@ def get_system_context(agent_name: str, owner: str, owner_time: int=0, context_f
     # 把一行一句話的技能索引寫進 system prompt：找技能先看這張表，命中直接用，
     # 不要再一輪輪 skill list / search 亂翻。任何失敗都不得影響主流程。
     try:
-        import skill_index as _skill_index
+        try:
+            from tool_bridge import get_tool as _get_tool
+            _skill_index = _get_tool("skill_index")
+        except Exception:
+            import skill_index as _skill_index
         _skill_blk = _skill_index.block()
         if _skill_blk:
             parts.append(_skill_blk)
@@ -1446,6 +1512,81 @@ def _ensure_token_table():
         ''')
         conn.commit()
 
+def _bill_llm_usage(total_tokens, extra=None, model_name=None):
+    """[indexPage|2026-10-28 01:15 HKT|補LLM入統一帳本|新增：把每次 LLM 呼叫用量記入 core/billing，令統一帳本可對帳全資源]
+
+    只計量、不定價、不扣款（billing 預設 shadow 只 append jsonl）。
+    快取命中部分記 llm_token_cached（半價資源），其餘記 llm_token。
+    統一結算 _audio_credits() 已明確略過兩者（LLM 由 token_usage 差額扣款），故補記不會雙扣。
+    任何失敗一律吞掉：計量絕不可拖垮回應。
+    """
+    try:
+        n = int(total_tokens or 0)
+        if n <= 0:
+            return
+        e = extra or {}
+        cached = max(0, min(int(e.get("cached_tokens") or 0), n))
+        import billing as _b
+        if cached:
+            _b.record("llm_token_cached", cached, meta={"model": model_name})
+        if n > cached:
+            _b.record("llm_token", n - cached, meta={"model": model_name})
+    except Exception:
+        pass
+
+
+# ══ [稚|2026-10-30|P1 身分漏帳] ══════════════════════════════════════════════
+# 問題：工具／系統呼叫用自身代號（tool / system / 空字串）寫 token_usage，
+#       統一結算 _sum_since(user_id) 係「精確比對 user_id」，永遠配對唔到，
+#       所以呢批用量 100% 漏收（實測 24 小時漏 80,140 tokens）。
+# 修法：log_token_usage 入口見到「非會員代號」時，改掛 core/billing 當前 context
+#       嘅發起會員（統一結算每回合用 billing_ctx 帶入；asyncio.to_thread 會複製
+#       context，工具執行緒一樣拿得到）。原始身分保留在 extra.bill_from /
+#       extra.bill_from_agent，稽核軌跡唔會失。
+# 影響面：只影響「本來就配對唔到任何會員」嘅記錄；正常會員記錄完全不動；
+#       無 billing ctx（cron／背景／單機腳本）時行為與改前一致。
+# 回滾：移除 _resolve_bill_identity 嘅呼叫即可，資料表結構不變。
+_BILL_SENTINEL_USERS = frozenset(("", "tool", "system", "unknown", "none", "null",
+                                 "assistant", "default", "cron", "worker", "tool_handler"))
+_BILL_SENTINEL_AGENTS = frozenset(("", "unknown", "none", "null", "default", "助手"))
+
+
+def _resolve_bill_identity(user_id, agent_name, extra):
+    """（P1 身分漏帳）把非會員記帳身分歸還給本回合發起會員。永不拋例外。"""
+    try:
+        _u = "" if user_id is None else str(user_id).strip()
+        _a = "" if agent_name is None else str(agent_name).strip()
+        _need_u = _u.lower() in _BILL_SENTINEL_USERS
+        _need_a = (not _a) or (_a.lower() in _BILL_SENTINEL_AGENTS)
+        if not (_need_u or _need_a):
+            return user_id, agent_name, extra
+        _ctx = None
+        try:
+            import billing as _bl
+            _ctx = _bl.current_ctx()
+        except Exception:
+            _ctx = None
+        if not isinstance(_ctx, dict):
+            return user_id, agent_name, extra
+        _cu = str(_ctx.get("user_id") or "").strip()
+        _ca = str(_ctx.get("agent_name") or "").strip()
+        _ex = dict(extra) if isinstance(extra, dict) else {}
+        _tag = False
+        if _need_u and _cu and _cu.lower() not in _BILL_SENTINEL_USERS:
+            _ex["bill_from"] = _u or "(empty)"
+            user_id = _cu
+            _tag = True
+        if _need_a and _ca and _ca.lower() not in _BILL_SENTINEL_AGENTS:
+            _ex["bill_from_agent"] = _a or "(empty)"
+            agent_name = _ca
+            _tag = True
+        if _tag:
+            _ex["bill_attr"] = "billing_ctx"
+        return user_id, agent_name, (_ex or None)
+    except Exception:
+        return user_id, agent_name, extra
+
+
 def log_token_usage(
     user_id: str,
     agent_name: str,
@@ -1458,6 +1599,8 @@ def log_token_usage(
     extra: dict = None
 ):
     """記錄單次 LLM 調用的 token 用量"""
+    # [稚|2026-10-30|P1 身分漏帳] 非會員身分（tool/system/空）改掛本回合發起會員
+    user_id, agent_name, extra = _resolve_bill_identity(user_id, agent_name, extra)
     _ensure_token_table()
     with closing(connect(TOKEN_DB_PATH)) as conn:
         conn.execute(
@@ -1470,6 +1613,8 @@ def log_token_usage(
              json.dumps(extra, ensure_ascii=False) if extra else None)
         )
         conn.commit()
+    # [indexPage|2026-10-28 01:15 HKT|補LLM入統一帳本|DB 記帳後同步補記統一帳本（shadow 只寫 jsonl、fail-open）]
+    _bill_llm_usage(total_tokens, extra, model_name)
 
 
 
@@ -1527,8 +1672,23 @@ def log_token_usage(
 
 
 # 全局 OpenAI 客戶端（按 event loop 隔離，避免多線程多 loop 互相覆蓋導致跨 loop 呼叫崩潰）
-_openai_clients = {}          # {loop_id: client}
+_openai_clients = {}          # {(loop_id, base_url, key_fp): client}
 _openai_clients_lock = threading.Lock()
+
+
+def _client_cache_key(loop, api_key: str, base_url: str):
+    """🔧 2026-11-08 稚：client 快取鍵 = loop 物件 id + 供應商位址 + 金鑰指紋（不存明文金鑰）。
+
+    原本只用 id(loop)，同一 loop 內所有 agent／所有 key 會共用「第一個建立」的 client，
+    導致全進程實際只認第一把 key（撞餘額／限流時全體連坐），且不同 base_url 會被
+    靜靜送到錯的供應商。加入 base_url 與金鑰指紋後，各 key／各供應商互不干擾。
+    """
+    fp = ""
+    try:
+        fp = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
+    except Exception:
+        fp = "nohash"
+    return (id(loop), (base_url or "").strip().rstrip("/"), fp)
 
 # ============ 🩹 2026-10-01 稚：上游內容風控（Content Exists Risk）自癒 ============
 _CONTENT_RISK_SIGNS = (
@@ -1624,10 +1784,14 @@ def _get_openai_client(api_key: str, base_url: str):
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
-    lid = id(loop)
+    key = _client_cache_key(loop, api_key, base_url)
     with _openai_clients_lock:
-        client = _openai_clients.get(lid)
-        if client is None or (loop is not None and loop.is_closed()):
+        client = _openai_clients.get(key)
+        if client is not None and loop is not None and loop.is_closed():
+            # loop 已關閉：先移除舊條目，避免殘留綁死循環的 client
+            _openai_clients.pop(key, None)
+            client = None
+        if client is None:
             client = openai.AsyncOpenAI(
                 api_key=api_key,
                 base_url=base_url,
@@ -1636,8 +1800,25 @@ def _get_openai_client(api_key: str, base_url: str):
                     "X-Title": "MOK AGI"
                 }
             )
-            _openai_clients[lid] = client
+            _openai_clients[key] = client
     return client
+
+
+def _drop_openai_clients_for_loop(loop):
+    """🔧 2026-11-08 稚：清理某個 event loop 名下「所有」client（臨時 loop 關閉後用）。
+
+    快取鍵改為多元組後，舊的 pop(id(loop)) 已無法對應，必須按 key[0] 逐個移除，
+    否則臨時 loop 的 client 會殘留在字典裡並長期佔用連線。
+    """
+    if loop is None:
+        return 0
+    lid = id(loop)
+    removed = 0
+    with _openai_clients_lock:
+        for k in [k for k in list(_openai_clients.keys()) if isinstance(k, tuple) and k and k[0] == lid]:
+            _openai_clients.pop(k, None)
+            removed += 1
+    return removed
 
 
 
@@ -1866,7 +2047,8 @@ async def call_llm(
                         #    往上拋，由 stream_gen 精簡工具輸出後重試，別讓整條任務直接死在風控上。
                         raise _ContentRiskError(str(e))
                     logging.exception("OpenAI 流式調用失敗")
-                    yield {"type": "reply", "content": f"❌ 生成失敗: {str(e)}"}
+                    # (2026-11-07 稚) 主模型失敗 → 交給外層做跨供應商「臨時包底」
+                    raise FallbackTrigger(str(e))
 
             async def stream_gen():
                 # (C) 自癒 v2（2026-10-02 稚）：上游串流中斷 → 自動重試 + 斷點續寫
@@ -1962,6 +2144,18 @@ async def call_llm(
                                 )}
                         return
                     except Exception as _e:
+                        # (2026-11-07 稚) 跨供應商臨時包底：只在「尚未輸出任何文字」時接手，
+                        #   避免與已輸出內容重複；不寫任何設定，下一輪自動回到預設模型。
+                        if isinstance(_e, FallbackTrigger) and not _emitted_text:
+                            _fb_text, _fb_label = "", ""
+                            try:
+                                _fb_text, _fb_label = await try_fallback(msgs, reason=str(_e))
+                            except Exception:
+                                logging.warning("包底模型呼叫異常", exc_info=True)
+                            if _fb_text:
+                                yield {"type": "think", "content": f"🩹 主模型失敗（{str(_e)[:60]}），已臨時改用包底模型：{_fb_label}"}
+                                yield {"type": "reply", "content": _fb_text}
+                                return
                         if isinstance(_e, _ContentRiskError):
                             if (not _cr_used) and (not _emitted):
                                 _cr_used = True
@@ -1984,6 +2178,15 @@ async def call_llm(
                         # (2026-10-10 稚) 主人指示：上游中斷／429 不再退避重試續寫（不凍 1–4 秒），
                         #   直接結束本輪並提示；已輸出內容保留，由使用者自行回「繼續」接續。
                         logging.exception("OpenAI 流式調用失敗")
+                        # (2026-11-16 稚) 僅補「尚未吐出任何正文」這一種情況：
+                        #   此時無重複正文風險；一次網路抖動會令整輪（如第 53 輪）白做，代價遠大於重送一次。
+                        #   已吐正文 / 429 一律維持 2026-10-10 決定，一格不改。
+                        #   工具呼叫事件是整條流跑完才 yield，斷流當刻工具尚未執行，重試不會重複副作用。
+                        if (not _is_429) and _retryable and (not _emitted_text) and _attempt < 2:
+                            yield {"type": "think", "content":
+                                   f"⚠️ 上游連線中斷（{type(_e).__name__}），0.8 秒後自動重試一次…"}
+                            await asyncio.sleep(0.8)
+                            continue
                         if _is_429:
                             _msg = "上游限流（429）：本次不再自動退避重試，請稍後再試。"
                         else:
@@ -3023,7 +3226,7 @@ def log_experience(
                 asyncio.set_event_loop(old_loop)
         # 🔧 清理臨時 loop 對應的 client，避免綁定已關閉循環的 client 殘留
         try:
-            _openai_clients.pop(id(loop), None)
+            _drop_openai_clients_for_loop(loop)
         except Exception:
             pass
         if isinstance(result, dict):

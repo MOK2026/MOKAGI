@@ -79,9 +79,14 @@ def _load_hidden_schemas():
 
 def _apply_schema_hide(module_name, module):
     """冷門工具的 schema 不送 LLM（模組照載，執行不受影響）。"""
-    if module_name not in _load_hidden_schemas():
-        return
+    # 2026-10-23 稚：同時比對模組名與 tool_schema.name —— 工具檔改名後
+    # （例如 graphify → graphify_tool）原本的隱藏設定不會失效。
+    _hidden = _load_hidden_schemas()
     info = getattr(module, "PLUGIN_INFO", None)
+    if module_name not in _hidden:
+        _schema = info.get("tool_schema") if isinstance(info, dict) else None
+        if not (isinstance(_schema, dict) and _schema.get("name") in _hidden):
+            return
     if isinstance(info, dict) and not isinstance(info, _HiddenInfo):
         module.PLUGIN_INFO = _HiddenInfo(info)
 
@@ -102,11 +107,17 @@ def load_tools() -> Tuple[Dict[str, Any], Dict[str, Any]]:
             continue
         module_name = filename[:-3]
         try:
-            spec = importlib.util.spec_from_file_location(
-                module_name, os.path.join(TOOLS_DIR, filename)
-            )
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            _path = os.path.join(TOOLS_DIR, filename)
+            spec = importlib.util.spec_from_file_location(module_name, _path)
+            # 2026-10-23 稚：同名模組全進程只留一份實例（裸名 import 與註冊表共用同一物件）
+            _existing = sys.modules.get(module_name)
+            if _existing is not None and os.path.abspath(getattr(_existing, "__file__", "") or "") == os.path.abspath(_path):
+                module = _existing          # 就地重載：保留 reload_tools 的語意
+                spec.loader.exec_module(module)
+            else:
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
             _apply_schema_hide(module_name, module)
             _tools[module_name] = module
             

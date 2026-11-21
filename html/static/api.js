@@ -6,7 +6,7 @@
 // ============================================================
 (function() {
     // 🔖 目前版本號（改版必改）
-    const __MOKAGI_VER__ = "2026100802";
+    const __MOKAGI_VER__ = "2026110201";
 
     // 🚀 啟動時自我檢查：若瀏覽器/CDN 快取了舊版，自動換成最新版
     (function selfCheck() {
@@ -63,6 +63,7 @@
         saySorry: window.MOKAGI_SAY_SORRY || '⚠️ 連接已斷開，嘗試重連...',
         agentIcon: window.MOKAGI_AGENT_ICON || '🤖',   // 新增：Agent 圖標
         theme: window.MOKAGI_THEME || '#4A90D9',
+        brandUrl: window.MOKAGI_BRAND_URL || 'https://mokagi.com/',  // 客服窗右上角 MOKAGI 字點去邊（預設官方網站；個別頁面可覆寫）
         quickLinks: window.quickLinks || [],           // 快速查詢按鈕列表 [{text, query, answer?}, ...]（有 answer 直接顯示、不打 LLM）
 
         // 🖥️ 沉浸式佈局配置
@@ -74,6 +75,23 @@
 
     };
     console.log('CONFIG 初始化:', CONFIG);
+    /* 2026-10-25 06:22（凜）：舊網域相容。
+       背景：64071181.xyz 於 2026-10-11 被 Cloudflare Page Rule 全站 301 至 mokagi.com，
+             導致本 widget 的 POST /api/chat 被 301 轉成 GET，SSE 與 socket.io 握手一併失敗，
+             外站畫面只會見到「⚠️ 連線失敗，請稍後重試。」
+       做法：發請求前先把舊主機名改寫為正式網域；只影響下列兩個主機名，其他來源一律不動。 */
+    (function () {
+        try {
+            var _legacy = { "64071181.xyz": "https://mokagi.com", "www.64071181.xyz": "https://mokagi.com" };
+            var _sv = String(CONFIG.server || "").replace(/\/+$/, "");
+            var _m = _sv.match(/^https?:\/\/([^\/:]+)/i);
+            if (_m && _legacy[_m[1].toLowerCase()]) {
+                CONFIG.server = _legacy[_m[1].toLowerCase()];
+                console.log("[MOKAGI] legacy host rewritten -> " + CONFIG.server);
+            }
+        } catch (e) { }
+    })();
+
 
     // ============================================================
     // 📝 內建 Markdown 渲染（無外部依賴，可安全嵌入任何網站）
@@ -781,7 +799,7 @@
                 <span>透明度</span>
                 <input type="range" id="mokagi-opacity-slider" min="20" max="100" value="${Math.round(CONFIG.mobileOpacity*100)}" style="width:50px;accent-color:#fff;" />
             </span>
-            <a href="/project/api/" target="_blank" style="color:#fff;text-decoration:none;font-size:11px;">MOKAGI</a>
+            <a href="${CONFIG.brandUrl}" target="_blank" style="color:#fff;text-decoration:none;font-size:11px;">MOKAGI</a>
             <span style="font-size:16px;cursor:pointer;" id="mokagi-close-btn">&times;</span>
         </span>`;
         header.querySelector('#mokagi-close-btn').addEventListener('click', toggleChat);

@@ -320,7 +320,7 @@ async def _llm_beats(subject, script, agent_config=None):
     }
 
 
-async def _handle_curated(subject, language, aspect, paragraphs, stop_at, agent_config):
+async def _handle_curated(subject, language, aspect, paragraphs, stop_at, agent_config, out_root=None):
     """video_source=curated 主流程。"""
     script = await _gen_script(subject, language, paragraphs)
     if not script:
@@ -344,7 +344,7 @@ async def _handle_curated(subject, language, aspect, paragraphs, stop_at, agent_
             "--stop-at", stop_at,
         ]
         rc, text = await _run_cli(cmd, timeout=900)
-        return _summarize(subject, stop_at, text)
+        return _summarize(subject, stop_at, text, out_root=out_root)
 
     plan = await _llm_beats(subject, script, agent_config)
     if not plan:
@@ -419,7 +419,7 @@ async def _handle_curated(subject, language, aspect, paragraphs, stop_at, agent_
     ]
     logger.info("[money] curated final: %s" % " ".join(cmd))
     rc, text = await _run_cli(cmd, timeout=900)
-    result = _summarize(subject, stop_at, text)
+    result = _summarize(subject, stop_at, text, out_root=out_root)
     if stop_at == "video":
         try:
             removed = _cleanup_local_videos()
@@ -443,19 +443,53 @@ def _balance_blocked(tool_name):
         return False
 
 
+def _agent_name_of(agent_config=None):
+    """目前 agent 名（admin 落點用）。"""
+    if isinstance(agent_config, dict):
+        _n = agent_config.get("MOK_AGENT_NAME")
+        if _n:
+            return str(_n)
+    return os.environ.get("MOK_AGENT_NAME") or ""
+
+
+def _resolve_out_root(user_id=None, agent_config=None):
+    """本次回合的落點根目錄（唯一權威：core/output_router）。
+
+    刻意不再以全域 os.environ['MOK_OUTPUT_DIR'] 為主要來源：
+      該變數由 turn_engine 每回合覆寫、且從不還原，
+      並行回合（會員A／會員B 同時跑）會互相踩，
+      A 的產物可能落進 B 的落點。
+    改為以本次 chat_id 即時計算；user_id 缺失（CLI／cron）才退回 env 相容。
+    """
+    if user_id:
+        try:
+            import sys as _sys
+            _core = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
+            if _core not in _sys.path:
+                _sys.path.insert(0, _core)
+            import output_router as _or
+            _role = _or.classify_role(user_id)
+            _base = _or.resolve_output_dir(_role, _agent_name_of(agent_config), user_id=user_id)
+            # 會員／訪客 -> <房間>/jobs/（與其他寫檔工具一致）；admin 的 base 已含 jobs/<今日>
+            return _base if _role == "admin" else os.path.join(_base, "jobs")
+        except Exception:
+            logger.warning("[money] output_router 不可用，退回 MOK_OUTPUT_DIR 相容路徑", exc_info=True)
+    return (os.environ.get("MOK_OUTPUT_DIR") or "").strip()
+
+
 async def handle_money(args, user_id: str = None, agent_config: Optional[Dict] = None) -> str:
     if _balance_blocked("money_video"):
         return json.dumps({"success": False, "error": "DeepSeek 餘額不足，已暫停非必要高耗工具（短影音生成）；請管理員補值後再試。"}, ensure_ascii=False)
     try:
         # 硬性前置檢查：沒有 MOK_OUTPUT_DIR（無落點／無身分）＝整個 money 功能停用，拒絕生成。
         # 不做向後相容：不退回 mpt 原路徑，也不產出任何檔案。
-        _out_root = (os.environ.get("MOK_OUTPUT_DIR") or "").strip()
+        _out_root = _resolve_out_root(user_id, agent_config)
         if not _out_root:
-            logger.error("[money] 未設定 MOK_OUTPUT_DIR：money 功能已停用，拒絕生成")
+            logger.error("[money] 無法解析產物落點（無 chat_id 且無 MOK_OUTPUT_DIR）：money 功能停用，拒絕生成")
             return json.dumps({
                 "success": False,
                 "disabled": True,
-                "error": "money 功能未啟用：環境缺少 MOK_OUTPUT_DIR（無落點／無身分），已停用，不生成。",
+                "error": "money 功能未啟用：無法解析產物落點（缺少會員身分），已停用，不生成。",
             }, ensure_ascii=False)
 
         p = _parse_args(args)
@@ -485,7 +519,7 @@ async def handle_money(args, user_id: str = None, agent_config: Optional[Dict] =
             stop_at = "video"
 
         if video_source == "curated":
-            return await _handle_curated(subject, language, aspect, paragraphs, stop_at, agent_config)
+            return await _handle_curated(subject, language, aspect, paragraphs, stop_at, agent_config, out_root=_out_root)
 
         cmd = [
             PYTHON, CLI,
@@ -512,7 +546,7 @@ async def handle_money(args, user_id: str = None, agent_config: Optional[Dict] =
             return json.dumps({"success": False, "error": "生成逾時（>15分鐘）"}, ensure_ascii=False)
 
         text = out.decode("utf-8", errors="ignore")
-        result = _summarize(subject, stop_at, text)
+        result = _summarize(subject, stop_at, text, out_root=_out_root)
         # 完整影片生成後自動清理已下載素材，避免堆積佔用磁碟（stop_at=materials 時保留素材供使用）
         if stop_at == "video":
             try:
@@ -543,8 +577,11 @@ def _cleanup_local_videos() -> int:
     return removed
 
 
-def _route_outputs(result: Dict) -> Dict:
-    """把本次生成的產物落到 MOK_OUTPUT_DIR（三層落點權威來源 output_router）。
+def _route_outputs(result: Dict, out_root: str = None) -> Dict:
+    """把本次生成的產物落到本次落點（三層落點權威來源 output_router）。
+
+    out_root 由 handle_money 依 chat_id 解析後傳入（防並行污染）；
+    未傳時才退回 MOK_OUTPUT_DIR 相容舊呼叫。
 
     - 有 MOK_OUTPUT_DIR：把 task 目錄的「所有產出」整包複製到
       <MOK_OUTPUT_DIR>/money_<task_id>/（影片、音檔、字幕 .srt/.ass/.vtt、
@@ -552,7 +589,7 @@ def _route_outputs(result: Dict) -> Dict:
     - 沒有：功能停用，直接失敗（無向後相容、不退回 mpt 原路徑）。
       正常情況已在 handle_money 頂部擋下，此處僅為防禦。
     """
-    out_root = (os.environ.get("MOK_OUTPUT_DIR") or "").strip()
+    out_root = (out_root or "").strip() or (os.environ.get("MOK_OUTPUT_DIR") or "").strip()
     src_dir = result.get("output_dir")
     if not out_root:
         logger.error("[money] 無 MOK_OUTPUT_DIR：落點不可用，money 功能停用（拒絕產出）")
@@ -609,7 +646,7 @@ def _route_outputs(result: Dict) -> Dict:
     return result
 
 
-def _summarize(subject: str, stop_at: str, log_text: str) -> str:
+def _summarize(subject: str, stop_at: str, log_text: str, out_root: str = None) -> str:
     """從 CLI 日誌中提取結果摘要。"""
     # 優先採用 CLI 本次回報的 task_id；取不到才退回 mtime 最新目錄
     newest_task = None
@@ -647,7 +684,7 @@ def _summarize(subject: str, stop_at: str, log_text: str) -> str:
     }
     if errors:
         result["warnings"] = errors
-    result = _route_outputs(result)
+    result = _route_outputs(result, out_root=out_root)
     # 9:16 成品自動接 MOKAGI 動態片尾（Reels 片尾卡）；任何失敗都不影響主流程
     try:
         if isinstance(result, dict) and result.get('videos') and stop_at == 'video':

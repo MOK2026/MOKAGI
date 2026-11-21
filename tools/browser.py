@@ -6,8 +6,11 @@
 # 2026-09-27 卓 進程鎖改為 per-profile + JSON 持有者資訊（pid/心跳），錯誤訊息顯示真正持有者
 # 2026-09-27 卓 工具描述補上：侍女預設用自己的專屬 profile（可並行）；同 profile 並行時第二個約等 20 秒失敗
 # 2026-09-28 衍 Xvfb 逐實例獨立：DISPLAY 改用 launch env 注入（不再改全域 os.environ）；編號改確定性掃描空閒；啟動前回收 PPID=1 孤兒
+# 2026-11-20 卓 P1 拆除「第一個實例優先 :1」（跨進程看不到彼此 → 全部擠上 :1 互搶焦點）；改一律使用實例專屬 Xvfb，取號加跨進程 flock 防撞號
 # 2026-09-28 衍 修正孤兒回收門檻 dn<10 → 只跳過 :0/:1（原 :2~:9 孤兒永遠清不掉）；實測已回收殘留 :2
 # ------------------------------------------------------------------------------------ #
+
+import contextvars   # 租戶隔離：per-呼叫 profile 綁定（必須在 _CTX_PROFILE 定義前載入）
 
 PLUGIN_INFO = {
     "command": "/browser",
@@ -68,6 +71,22 @@ _default_profile_agent = None                            # _default_profile 目�
 _instances = {}          # profile -> {playwright, browser, context, page, xvfb_proc, display_num}
 _last_profile = "default"  # 未指定 profile 時的操作目標（最近一次使用的 profile）
 
+# ==================== 租戶（會員）隔離 2026-11-15 mokagi說明 ====================
+# 問題：_default_profile / _last_profile 是模組全域，若用它傳遞「本次呼叫者的 profile」，
+#       兩個會員並行時（await 之後）會互相覆蓋 → A 可能操作到 B 的瀏覽器。
+# 解法：用 contextvars 綁定「本次呼叫」的 profile。它在同一 asyncio task（含其 await
+#       出去的子呼叫）內自動傳遞、跨 task 互不可見，天然免疫競態。
+# 值為 None ＝不是租戶會員（管理員／內部任務）→ 所有舊邏輯完全不變。
+_CTX_PROFILE = contextvars.ContextVar("mok_browser_tenant_profile", default=None)
+
+
+def _ctx_profile():
+    """本次呼叫被鎖定的租戶 profile 名稱；非租戶會員回 None。"""
+    try:
+        return _CTX_PROFILE.get()
+    except Exception:
+        return None
+
 
 def _agent_profile_name(agent_config) -> str:
     """由呼叫端侍女推導預設 profile 名稱（統一交由 mok_profile 模組，單一真相來源）。
@@ -79,6 +98,10 @@ def _seed_profile_if_needed(profile_name: str, profile_dir: str) -> str:
     """若侍女專屬 profile 尚未建立，則從 browser_profile2 複製一份種子。
     複製邏輯統一交由 mok_profile 模組（單一真相來源）。"""
     if profile_name == "default":
+        return ""
+    # 租戶（會員）profile 絕不播種：browser_profile2 內含管理員登入狀態，
+    # 複製給會員即等於把主人的登入狀態送出去（2026-11-15 mokagi說明）
+    if str(profile_name).startswith(mok_profile.TENANT_PREFIX) or _ctx_profile():
         return ""
     try:
         if mok_profile.seed_profile(profile_dir):
@@ -101,6 +124,7 @@ import logging
 import re
 import signal
 from typing import Optional, Dict, Union
+from urllib.parse import urlparse
 import mok_profile as mok_profile  # 全系統統一的 profile 推導（單一真相來源）
 
 # MOKAGI 沙箱：Chromium 存放在共享的 .mok/playwright-browsers
@@ -394,6 +418,44 @@ def _check_xvfb() -> bool:
     """檢查 Xvfb 是否可用"""
     return shutil.which("Xvfb") is not None
 
+MOK_DISPLAY_ALLOC_LOCK = "/tmp/mok_xvfb_alloc.lock"
+
+
+def _acquire_display_alloc_lock():
+    """跨進程序列化「挑號 + 起 Xvfb」，避免兩個進程同時挑到同一編號。
+
+    鎖只覆蓋取號與啟動（含 socket 就緒等待），拿到即放；瀏覽器本身不持此鎖，
+    所以不同 agent 的瀏覽器仍是真並行。取鎖失敗（例如 /tmp 不可寫）不阻擋流程，
+    退回原本「看運氣」的行為，不讓這把鎖變成新的單點故障。
+    """
+    try:
+        fd = os.open(MOK_DISPLAY_ALLOC_LOCK, os.O_CREAT | os.O_RDWR, 0o644)
+    except Exception:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+    except Exception:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        return None
+
+
+def _release_display_alloc_lock(fd) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        os.close(fd)
+    except Exception:
+        pass
+
+
 def _start_xvfb(profile: str = "default") -> int:
     """啟動該 profile 專屬的 Xvfb 虛擬顯示器，返回 display number（多 profile 各自獨立）"""
     global _xvfb_proc, _display_num
@@ -404,14 +466,13 @@ def _start_xvfb(profile: str = "default") -> int:
     # 先回收上一輪行程重啟後遺留的孤兒 Xvfb／瀏覽器，避免編號被幽靈佔住、資源被吃光
     _reap_orphan_browsers()   # 內含 _reap_orphan_xvfb()
 
-    # 第一個實例優先使用既有桌面顯示器 :1（即 noVNC 桌面面板所見），讓 Chrome 直接出現在桌面上
-    if os.path.exists("/tmp/.X11-unix/X1") and not any(
-        i.get("display_num") == 1 for i in _instances.values()
-    ):
-        display_num = 1
-        xvfb_proc = None
-        os.environ["DISPLAY"] = ":1"
-    else:
+    # 2026-11-20 卓 P1：一律使用「本實例專屬」的 Xvfb，不再借用桌面 :1。
+    # 拆除原因：_instances 只是『本進程內』的字典，不同 agent 是不同進程、互相看不到，
+    # 每個進程都以為自己是「第一個實例」→ 全部擠上 :1 互搶焦點／互相遮擋
+    # （實測：兩個獨立進程、兩個不同 profile，兩個都拿到 display 1）。
+    # 取號＋起 Xvfb 包在跨進程 flock 內，避免兩進程同時挑到同一編號而啟動失敗。
+    alloc_lock = _acquire_display_alloc_lock()
+    try:
         # 確定性分配：依序挑「真正空閒」的編號（2-99），不與其他實例重複，
         # 且 /tmp/.X11-unix/X{n} 與 /tmp/.X{n}-lock 皆不存在（避免撞殘留/他人）
         used = {i.get("display_num") for i in _instances.values()}
@@ -438,7 +499,16 @@ def _start_xvfb(profile: str = "default") -> int:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        # 等 socket 就緒再交還，避免瀏覽器比 Xvfb 早起而連不上（最多 5 秒）
+        for _ in range(50):
+            if os.path.exists(f"/tmp/.X11-unix/X{display_num}"):
+                break
+            if xvfb_proc.poll() is not None:
+                break
+            time.sleep(0.1)
         # 不再改全域 DISPLAY；改由 _browser_env(display) 逐實例注入
+    finally:
+        _release_display_alloc_lock(alloc_lock)
 
     if profile not in _instances:
         _instances[profile] = {}
@@ -480,11 +550,11 @@ def _stop_xvfb(profile: str = "default"):
 def _extract_profile(args):
     """從參數中提取 profile=xxx，返回 (clean_args, profile_or_None)。"""
     if isinstance(args, str) and "profile=" in args:
-        prof = _default_profile
+        prof = _ctx_profile() or _default_profile
         rest = []
         for t in args.split():
             if t.startswith("profile="):
-                prof = t.split("=", 1)[1].strip() or _default_profile
+                prof = _ctx_profile() or t.split("=", 1)[1].strip() or _default_profile
             else:
                 rest.append(t)
         return " ".join(rest), prof
@@ -807,7 +877,26 @@ async def handle_browser(args: Union[str, dict], chat_id: str = None, agent_conf
     global _default_profile, _default_profile_agent, _last_profile
     _maybe_reap_orphans()
     _default_profile = _agent_profile_name(agent_config)
-    if _default_profile_agent != agent_name:
+
+    # --- 租戶隔離（2026-11-15 mokagi說明）-------------------------------------------
+    # 非管理員會員：一律使用 tp__<tenant> 這個獨立 profile，不接受 profile=xxx 指定，
+    # 亦不讀寫任何侍女／管理員 profile（防跨會員洩漏登入狀態）。
+    # 管理員：ctx 保持 None，全部沿用舊行為，零影響。
+    _tenant_scoped_profile = ""
+    try:
+        _tenant_dir = mok_profile.resolve_profile_dir(tenant=chat_id)
+        _tenant = mok_profile.normalize_tenant(chat_id)
+        if _tenant and not mok_profile.is_admin_tenant(_tenant):
+            _tenant_scoped_profile = os.path.basename(_tenant_dir)
+        elif str(chat_id or "").strip().startswith(("web_guest_", "guest:")):
+            _tenant_scoped_profile = os.path.basename(_tenant_dir)   # 訪客亦不共用管理員 profile
+    except Exception:
+        _tenant_scoped_profile = ""
+    _CTX_PROFILE.set(_tenant_scoped_profile or None)
+    if _tenant_scoped_profile:
+        _default_profile = _tenant_scoped_profile
+        _last_profile = _tenant_scoped_profile
+    elif _default_profile_agent != agent_name:
         _default_profile_agent = agent_name
         _last_profile = _default_profile
 
@@ -816,7 +905,8 @@ async def handle_browser(args: Union[str, dict], chat_id: str = None, agent_conf
         _, _lock_profile = _extract_profile(action_args or "")
     except Exception:
         _lock_profile = None
-    _lock_profile = _lock_profile or _default_profile
+    # 租戶會員：鎖與操作一律用自己那個 profile（忽略 profile=wa 之類的指定）
+    _lock_profile = _tenant_scoped_profile or _lock_profile or _default_profile
     lock_file = _browser_lock_file(_lock_profile)
 
     holder_info = {
@@ -1036,15 +1126,48 @@ def _reap_profile_stragglers(profile_dir: str) -> dict:
     return {"success": True, "reaped": len(details), "killed": killed, "details": details}
 
 
-def _home_playwright_proxy():
-    """browser launch 走家機出口（home_ip 旗標）；家機不可用回 None（fallback 主機直連）。
+# ===== 社交平台強制家機出口（2026-10-22 主人指令：寫死在程式層）=====
+# 凡 Facebook / Meta 系（FB、IG、Messenger、Threads、WhatsApp）之瀏覽器操作，
+# 一律必須經家機出口。三層強制：
+#   ① launch 自動開啟（profile 名含社交關鍵字，或 MOK_BROWSER_HOME_IP=always 全域強制）
+#   ② 家機不可用即拒絕啟動（fail-closed，絕不靜默退回機房 IP）
+#   ③ goto 前往社交網域前檢查該實例是否帶家機出口，否則拒絕
+HOME_IP_REQUIRED_DOMAINS = (
+    "facebook.com", "fb.com", "fb.watch", "facebook.net", "messenger.com",
+    "instagram.com", "threads.net", "threads.com", "whatsapp.com", "wa.me",
+)
+HOME_IP_PROFILE_HINTS = ("fb", "facebook", "mokagi", "insta", "ig_", "wa", "whatsapp", "threads", "meta")
+
+
+def _require_home_ip_for_profile(profile_name: str) -> bool:
+    p = (profile_name or "").lower()
+    return any(h in p for h in HOME_IP_PROFILE_HINTS)
+
+
+def _require_home_ip_for_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return any(host == d or host.endswith("." + d) for d in HOME_IP_REQUIRED_DOMAINS)
+
+
+def _home_playwright_proxy(strict=False):
+    """回傳家機出口 proxy。strict=True 時家機不可用即拋錯（fail-closed），不回 None。
     Playwright 只吃 socks5://（不吃 socks5h）。"""
+    detail = {}
     try:
         import home_proxy
         if home_proxy.is_home_ip():
             return home_proxy.home_proxy(playwright=True)
-    except Exception:
-        pass
+        detail = home_proxy.check_home_ip() or {}
+    except Exception as e:
+        detail = {"msg": f"home_proxy 載入或檢查失敗：{e}"}
+    if strict:
+        raise RuntimeError(
+            "家機出口不可用，已拒絕以機房 IP 啟動（fail-closed）："
+            + json.dumps(detail, ensure_ascii=False)[:300]
+        )
     return None
 
 
@@ -1052,25 +1175,51 @@ async def _handle_launch(args: str) -> str:
     """啟動 Chromium 瀏覽器（支援 profile=xxx 指定獨立設定檔；多 profile 可並行共存，互不關閉）"""
     # --- 解析 profile 參數：/browser launch profile=wa ---
     # 未指定 profile= 時，採用呼叫端侍女的專屬 profile（不存在會自動種子複製）
-    profile_name = _default_profile
+    # 租戶會員：本次呼叫的 profile 已被鎖定，任何 profile=xxx 一律忽略（防跨會員）
+    _locked = _ctx_profile()
+    profile_name = _locked or _default_profile
     clean_args = (args or "").strip()
     if "profile=" in clean_args:
         for token in clean_args.split():
             if token.startswith("profile="):
-                profile_name = token.split("=", 1)[1].strip() or _default_profile
+                profile_name = _locked or token.split("=", 1)[1].strip() or _default_profile
         # 從參數中移除 profile=xxx，避免影響 use_persistent 判斷
         clean_args = " ".join(t for t in clean_args.split() if not t.startswith("profile="))
     # --- 解析 home_ip 旗標：/browser launch home_ip → 走家機出口（預設關閉，向後相容）---
     use_home_ip = "home_ip" in clean_args.split()
     if use_home_ip:
         clean_args = " ".join(t for t in clean_args.split() if t != "home_ip")
+    # 強制規則：社交 profile 一律走家機；MOK_BROWSER_HOME_IP=always 則全域強制
+    _force_home_env = os.environ.get("MOK_BROWSER_HOME_IP", "").strip().lower() in ("1", "always", "force", "true")
+    _home_forced = False
+    if not use_home_ip and (_force_home_env or _require_home_ip_for_profile(profile_name)):
+        use_home_ip = True
+        _home_forced = True
 
     # 統一推導：交由 mok_profile 模組（單一真相來源）；種子複製由下方 _seed_profile_if_needed 處理
     profile_dir = mok_profile.resolve_profile_dir(explicit=profile_name, seed=False)
-    proxy = _home_playwright_proxy() if use_home_ip else None
+    if use_home_ip:
+        try:
+            proxy = _home_playwright_proxy(strict=True)
+        except Exception as e:
+            return json.dumps({
+                "success": False,
+                "action": "launch",
+                "error": f"⛔ 拒絕啟動：此 profile（{profile_name}）必須經家機出口，但家機不可用。{e}",
+                "hint": "請確認家機開機、Tailscale 在線、gost socks5 端口開放後再試。",
+            }, ensure_ascii=False)
+    else:
+        proxy = None
 
     # 目標 profile 已存在且頁面活著 → 直接切換為活躍實例；絕不關閉其他 profile
     inst = _instances.get(profile_name)
+    if inst and inst.get("page") is not None and use_home_ip and not inst.get("home_ip"):
+        # 舊實例係機房 IP 開嘅 → 強制關閉重啟，唔可以靜默沿用
+        try:
+            await _close_instance(profile_name)
+        except Exception:
+            pass
+        inst = None
     if inst and inst.get("page") is not None:
         try:
             await inst["page"].title()
@@ -1208,6 +1357,7 @@ async def _handle_launch(args: str) -> str:
         "page": page,
         "xvfb_proc": _instances.get(profile_name, {}).get("xvfb_proc"),
         "display_num": _instances.get(profile_name, {}).get("display_num"),
+        "home_ip": bool(use_home_ip),
     }
     _set_active(profile_name)
 
@@ -1217,6 +1367,8 @@ async def _handle_launch(args: str) -> str:
         "message": (f"瀏覽器已啟動（profile: {profile_name}）" + (f"\n{seed_msg}" if seed_msg else "")),
         "display": display,
         "persistent": use_persistent,
+        "home_ip": bool(use_home_ip),
+        "home_ip_forced": _home_forced,
         "profile": profile_name,
         "active_profiles": list(_instances.keys())
     }, ensure_ascii=False)
@@ -1224,7 +1376,7 @@ async def _handle_launch(args: str) -> str:
 
 async def _ensure_page(profile: str = None):
     """確保指定 profile 的瀏覽器和頁面已就緒，否則拋出錯誤"""
-    target = profile or _last_profile or _default_profile or _active_profile
+    target = _ctx_profile() or profile or _last_profile or _default_profile or _active_profile
     inst = _instances.get(target)
     if not inst or inst.get("page") is None:
         raise RuntimeError(f"瀏覽器尚未啟動（profile: {target}），請先執行 /browser launch profile={target}")
@@ -1244,8 +1396,22 @@ async def _handle_goto(args: str) -> str:
     url = clean_args.strip()
     if not url:
         return json.dumps({"success": False, "error": "請提供網址，例如：/browser goto https://example.com"}, ensure_ascii=False)
-    if not url.startswith("http"):
+    if not url.startswith(("http://", "https://", "file://", "about:", "data:", "chrome:", "view-source:", "blob:")):
         url = "https://" + url
+
+    # 強制規則③：社交網域一律必須經家機出口（防止用機房 IP 做 FB/IG 動作）
+    if _require_home_ip_for_url(url):
+        _inst = _instances.get(_active_profile) or {}
+        if not _inst.get("home_ip"):
+            return json.dumps({
+                "success": False,
+                "action": "goto",
+                "url": url,
+                "error": ("⛔ 已攔截：Facebook/Meta 系網域必須經家機出口，但當前 profile（"
+                          f"{_active_profile}）不是以家機啟動的。"),
+                "hint": f"請先執行 /browser launch profile={_active_profile} home_ip 重啟，再前往。",
+                "blocked_by": "home_ip_policy",
+            }, ensure_ascii=False)
 
     await page.goto(url, wait_until="domcontentloaded", timeout=30000)
     title = await page.title()
@@ -1416,6 +1582,22 @@ async def _handle_close(args: str = "") -> str:
             "profile": prof
         }, ensure_ascii=False)
 
+    # 租戶會員：close 只准關自己的 profile，絕不可關到他人（含管理員）的瀏覽器
+    _locked = _ctx_profile()
+    if _locked:
+        if _locked in _instances:
+            errors = await _close_instance(_locked)
+            return json.dumps({
+                "success": True, "action": "close",
+                "message": f"瀏覽器已關閉（profile: {_locked}）",
+                "profile": _locked, "errors": errors,
+                "remaining": list(_instances.keys())
+            }, ensure_ascii=False)
+        return json.dumps({
+            "success": True, "action": "close",
+            "message": f"瀏覽器未在運行（profile: {_locked}）", "profile": _locked
+        }, ensure_ascii=False)
+
     # 關閉全部實例
     closed = list(_instances.keys())
     total_errors = []
@@ -1438,13 +1620,17 @@ async def _handle_status(args: str = "") -> str:
         return json.dumps({"success": True, "action": "status", "running": False, "instances": []}, ensure_ascii=False)
 
     instances = []
-    target = prof or _last_profile or _active_profile
+    target = _ctx_profile() or prof or _last_profile or _active_profile
     for p, inst in _instances.items():
+        if _ctx_profile() and p != _ctx_profile():
+            continue   # 租戶會員只看得到自己的瀏覽器狀態
         page = inst.get("page")
         info = {
             "profile": p,
             "display": inst.get("display_num"),
-            "active": (p == _active_profile)
+            "active": (p == _active_profile),
+            "home_ip": bool(inst.get("home_ip")),
+            "egress": ("家機" if inst.get("home_ip") else "機房直連"),
         }
         if page is not None:
             try:
@@ -1506,6 +1692,10 @@ _CLEAN_ALL = "all"
 
 def _clean_targets(prof: str) -> list:
     """回傳要清理的 (profile 名稱, 目錄) 清單；prof='all' 時涵蓋全部 profile 與舊共用目錄。"""
+    # 租戶會員：只准清自己的 profile（連 all 亦不解封，避免清到管理員／他人的快取）
+    _locked = _ctx_profile()
+    if _locked:
+        return [(_locked, mok_profile.resolve_profile_dir(explicit=_locked, seed=False))]
     if prof == _CLEAN_ALL:
         root = mok_profile.profiles_root()
         out = [("default", mok_profile.default_profile_dir())]

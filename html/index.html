@@ -25,6 +25,8 @@
     <link rel="stylesheet" href="{{ asset_url('style.css') }}">
     <link rel="stylesheet" href="{{ asset_url('mok-polish.css') }}">
     <link rel="stylesheet" href="{{ asset_url('index-skin.css') }}">
+    <!-- 單線 SVG 圖示系統（第二階段）· idx 2026-11-15 05:42 (HK)：彩色 emoji → 單線 SVG -->
+    {# 停用 2026-11-15：mok-icons 會 paint 全 body + MutationObserver，聊天頁疑似卡死，待修 #}
     <!-- QuickNav 快捷提示套件 by indexPage -->
     <link rel="stylesheet" href="{{ asset_url('quicknav/quicknav.css') }}">
 
@@ -34,10 +36,36 @@
     <script>window.MOKAGI_PRICE = {{ MOKAGI_PRICE | tojson }};</script>
     <script src="{{ asset_url('mok_price.js') }}"></script>
     <script src="{{ asset_url('notify.js') }}"></script>
+    <script src="{{ asset_url('stt-voice.js') }}"></script>
     <script src="{{ asset_url('main.js') }}"></script>
+    <script src="{{ asset_url('noemoji.js') }}"></script>
+    <!-- 圖示繪製器：把圖示位置的 emoji 換成 <symbol> 引用 · idx 2026-11-15 05:42 (HK) -->
+    {# 停用 2026-11-15：同上，圖示繪製器暫停載入 #}
+    <script src="{{ asset_url('nuwa_creator.js') }}"></script>
 <style>[data-admin-only].mok-hidden{display:none!important;}[data-login-only].mok-hidden{display:none!important;}#toolsPanel.mok-hidden,#toolsPanel2.mok-hidden{display:none!important;}.agent-header button.mok-hidden{display:none!important;}.mok-channels{position:relative;display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}.mok-channels>.header-btns-dropdown{left:0;right:auto;top:calc(100%
 .mok-channels .mok-channels-label{font-size:10px;letter-spacing:1px;opacity:.55;margin-right:2px;white-space:nowrap}
 </style>
+    {#- 主頁覆蓋層（per 會員，資料驅動）· indexPage 2026-11-14 03:40 (HK)
+        沒有 page_overlay 的會員：本段整段不輸出，輸出位元組與改動前完全相同。 -#}
+    {% if page_overlay and page_overlay.css %}<style id="mokOverlayCss">{{ page_overlay.css | safe }}</style>{% endif %}
+    {% if page_overlay and (page_overlay.css or page_overlay.blocks) %}
+    <style id="mokOverlayUi">
+    #mokPageBlocks{position:fixed;left:14px;bottom:14px;z-index:1200;width:286px;max-height:40vh;display:flex;flex-direction:column;background:rgba(24,28,36,.97);border:1px solid #2e3644;border-radius:12px;box-shadow:0 10px 28px rgba(0,0,0,.45);color:#cfd3dc;font-size:13px;line-height:1.55;font-family:inherit;overflow:hidden}
+    #mokPageBlocks .mok-pb-head{display:flex;align-items:center;gap:7px;padding:8px 10px;background:rgba(255,255,255,.045);cursor:pointer;user-select:none;outline:none}
+    #mokPageBlocks .mok-pb-head:focus-visible{box-shadow:inset 0 0 0 2px #3b82f6}
+    #mokPageBlocks .mok-pb-name{flex:1;font-weight:600;font-size:12.5px;letter-spacing:.4px;color:#e8ebf1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    #mokPageBlocks .mok-pb-count{font-size:11px;opacity:.5}
+    #mokPageBlocks .mok-pb-chev{font-size:11px;opacity:.6;transition:transform .18s}
+    #mokPageBlocks.is-collapsed .mok-pb-chev{transform:rotate(-90deg)}
+    #mokPageBlocks .mok-pb-body{overflow:auto;padding:8px 10px;display:flex;flex-direction:column;gap:8px;scrollbar-width:thin}
+    #mokPageBlocks.is-collapsed .mok-pb-body{display:none}
+    #mokPageBlocks .mok-pb-card{background:rgba(255,255,255,.032);border:1px solid rgba(255,255,255,.07);border-radius:9px;padding:8px 9px}
+    #mokPageBlocks .mok-pb-card-title{margin:0 0 4px;font-size:12.5px;font-weight:600;color:#9ecbff}
+    #mokPageBlocks .mok-pb-card-text{margin:0;white-space:pre-wrap;word-break:break-word;font-size:12.5px;color:#cfd3dc}
+    #mokPageBlocks .mok-pb-card-by{margin-top:6px;font-size:10.5px;opacity:.45;text-align:right}
+    @media(max-width:768px){ #mokPageBlocks{left:8px;bottom:78px;width:178px;max-height:34vh;font-size:12.5px}#mokPageBlocks:not(.is-collapsed){right:8px;width:auto}}
+    </style>
+    {% endif %}
 </head>
 <body>
     <!-- ★ 頂端會員 Token 能量條 · idx 2026-10-09 (HK)｜寬 100% 置頂；顏色/高度/閃爍依 Token 剩餘額度分級 --><div id="tokenEnergyBar" class="token-energy-bar"><div class="token-energy-fill" id="tokenEnergyFill"></div></div><div class="app-container">
@@ -47,7 +75,7 @@
             <div class="agent-header">
                 <span class="agent-header-actions">
                     <button id="createQiBtn" data-login-only class="mok-pill mok-hidden" style="--tone:#4ec9b0;">➕</button>
-                    <span class="mok-channels" id="mokChannelGroup"><button id="channelBtn" class="mok-pill" style="--tone:#4ec9b0;" title="頻道" aria-haspopup="true" aria-expanded="false">📡 頻道 ▾</button><div class="header-btns-dropdown" id="channelDropdown"><button id="meetingBtn" class="header-dropdown-item" style="--tone:#4ec9b0;" onclick="location.href='會議模式'">📋 會議</button><button id="gameBtn" class="header-dropdown-item" style="--tone:#ffb84d;" onclick="location.href='game'">🎮 game</button><button id="live3Btn" class="header-dropdown-item" style="--tone:#e06c9f;" onclick="location.href='report/病毒引擎/直播房3/index.html'">🎬 直播房3</button><button id="social2Btn" class="header-dropdown-item" style="--tone:#4ea3ff;" onclick="location.href='report/春/mokagi社交平台2/index.html'">🌐 mokagi社交平台2</button></div></span>
+                    <span class="mok-channels" id="mokChannelGroup"><button id="channelBtn" class="mok-pill" style="--tone:#4ec9b0;" title="頻道" aria-haspopup="true" aria-expanded="false">📡 頻道 ▾</button><div class="header-btns-dropdown" id="channelDropdown"><button id="meetingBtn" class="header-dropdown-item" style="--tone:#4ec9b0;" onclick="location.href='會議模式v2'">📋 會議</button><button id="gameBtn" class="header-dropdown-item" style="--tone:#ffb84d;" onclick="location.href='game'">🎮 game</button><button id="live3Btn" class="header-dropdown-item" style="--tone:#e06c9f;" onclick="location.href='report/病毒引擎/直播房3/index.html'">🎬 直播房3</button><button id="social2Btn" class="header-dropdown-item" style="--tone:#4ea3ff;" onclick="location.href='report/春/mokagi社交平台2/index.html'">🌐 mokagi社交平台2</button></div></span>
                     <button id="clearAllJobsBtn" class="mok-pill mok-pill--danger" style="--tone:#e05561; display:none;" title="一鍵清空所有 Agent 的 _job.json">🧹 清空Jobs</button>
                 </span>
                 <button class="collapse-btn" id="toggleAgentSidebar">◀</button>
@@ -74,11 +102,13 @@
                     <div class="header-more-static" id="headerMoreStatic">
                         <!-- src="/member" 鍵：點它開會員浮動面板（iframe src=/member） -->
                         <!-- ★ 2026-09-27：會籍鍵已移除，改由下方 Token 餘額鍵開啟會員面板 -->
-                        <div class="header-token-balance header-dropdown-item" id="headerTokenBalance" data-src="/member" title="每月 Token 額度 - 已用 = 剩餘（點擊開會員面板）">🧮 —</div>
+                        <div class="header-token-balance header-dropdown-item" id="headerTokenBalance" data-src="/member" title="Token 餘額：免費＋付費（點擊開會員面板）">🧮 —</div>
                         <button id="notifyToggleBtn" class="header-dropdown-item notify-toggle-btn" title="完成提示">🔔 通知</button>
                         <!-- ★ 護眼鍵組搬入會員框 by idx 2026-10-10 (HK)：原在聊天頂列 #agentHeaderBtns，主人指示移入會員下拉；id 與事件綁定不變，main.js 護眼模組免改 -->
                         <button id="eyeCareBtn" class="header-dropdown-item" style="--tone:#e0a458;" aria-pressed="false" title="護眼模式（低藍光暖色，適合關燈使用）">🌙 護眼</button>
                         <input id="eyeCareLevel" type="range" min="10" max="80" step="1" value="51" aria-label="護眼強度" title="護眼強度：越右越暗（10%~80%）">
+                        <!-- ★ 無圖示模式 by idx 2026-11-20 01:35 (HK)：會員下拉一鍵收起頁面所有 emoji 圖示（左側名片 icon、訊息 meta 的 📋 🧠 👍 🔖 💰、送出鍵等）。只改顯示層——agent 的 icon 資料與工具鍵名一字不動；隱藏規則全在 body.mok-noemoji 作用域，預設關閉＝與改動前完全相同；狀態存 localStorage，重整／重啟後保留；#noEmojiBtn 自身永不被隱藏。 -->
+                        <button id="noEmojiBtn" class="header-dropdown-item" style="--tone:#9c8fc0;" aria-pressed="false" title="無圖示模式：收起頁面所有 emoji 圖示（不改任何資料）">🙈 無圖示</button>
                         <div class="header-dropdown-gap" aria-hidden="true"></div>
                         <button id="stopBtn" data-admin-only class="mok-pill mok-pill--danger header-stop-btn header-dropdown-item mok-hidden" style="--tone:#e05561;" title="主人重啟（完整重啟 mokagi：重載所有程式碼與補丁；admin 專用）">🔒 <span class="btn-label">主人重啟</span></button>
                     </div>
@@ -94,7 +124,7 @@
             <!-- ═══════ 輸入區 ═══════ -->
             <div class="chat-input-area">
 
-                <!-- 工作中指示器 - 3D 侍女工作場景 -->
+                <!-- 工作中指示器 - 3D AI 助手工作場景 -->
                 <div id="workingIndicator" class="working-indicator" style="display:none;">
                     <div class="work-wave"></div>
                     <div class="work-scene">
@@ -177,7 +207,7 @@
                     <button data-tool="短劇王Veo" title="短劇王Veo 操作台（逐鏡接力・自動抽尾幀）">🎥 短劇王Veo</button>
                     <button data-tool="game">🎮 game</button>
                     <button data-tool="ascii">🎨 ASCII</button>
-                    <button data-tool="侍女辦公桌" title="侍女辦公桌看板（需登入）">🪑 侍女辦公桌</button>
+                    <button data-tool="侍女辦公桌" title="AI 助手辦公桌看板（需登入）">🪑 AI 助手辦公桌</button>
                     <button data-tool="自助頁原型" data-admin-only class="mok-hidden" title="自助頁原型（痛點 → AI demo → 三段定價）">🧪 自助頁原型</button>
                 </div>
                 <button id="toolsMoreBtn" class="tools-more-btn" title="更多工具" style="display:none;">⋯</button>
@@ -259,6 +289,19 @@
                     </div>
                     <div class="role-loading" id="roleLoading" style="display:none;">⏳ 載入角色列表...</div>
                     <div class="role-info" id="roleInfo" style="display:none;"></div>
+                    <!-- ══ 女媧即場造角色（2026-11-11 by 泠）══ -->
+                    <div class="create-agent-field" id="nuwaBox" style="margin-top:10px;">
+                        <button type="button" id="nuwaToggle" style="width:100%;text-align:left;background:#20242e;color:#8fd3c4;border:1px dashed #3d5a55;border-radius:8px;padding:9px 12px;cursor:pointer;font-size:0.9rem;">▸ 冇啱嘅？用一句話描述，女媧即場造一個</button>
+                        <div id="nuwaPanel" style="display:none;margin-top:8px;padding:10px;background:#1b1f27;border:1px solid #2e3644;border-radius:8px;">
+                            <textarea id="nuwaBrief" maxlength="600" rows="3" placeholder="例：專寫小紅書護膚種草，語氣親切、不誇大療效，交付可直接發的貼文" style="width:100%;box-sizing:border-box;background:#12151c;color:#e6e6e6;border:1px solid #2e3644;border-radius:6px;padding:8px;font-size:0.85rem;resize:vertical;"></textarea>
+                            <label style="display:flex;align-items:center;gap:6px;margin:8px 0 2px;color:#9aa4b2;font-size:0.82rem;cursor:pointer;"><input type="checkbox" id="nuwaResearch" /> 上網調研（較慢較準，3–8 分鐘）</label>
+                            <div style="display:flex;align-items:center;gap:10px;margin-top:8px;">
+                                <button type="button" id="nuwaGo" style="background:#3d5a55;color:#d9fff5;border:none;border-radius:6px;padding:7px 14px;cursor:pointer;font-size:0.9rem;">✨ 生成私人角色</button>
+                                <small style="color:#6f7a89;">Powered by <a href="https://github.com/alchaincyf/nuwa-skill" target="_blank" rel="noopener" title="女媧 · Skill造人術 by 花叔" style="color:#8fd3c4;text-decoration:none;">女媧</a></small>
+                            </div>
+                            <div id="nuwaStatus" style="margin-top:8px;font-size:0.82rem;line-height:1.5;color:#cfd3dc;"></div>
+                        </div>
+                    </div>
                 </div>
             </div>
             <div class="create-agent-footer">
@@ -294,7 +337,8 @@
       for(_k=0;_k<_mem.length;_k++){ _mem[_k].classList.add('mok-mh'); }
       if(window.MOK_LOGGED_IN){ for(_k=0;_k<_mem.length;_k++){ _mem[_k].classList.remove('mok-mh'); } }
       if(!on){
-        var _allow={room:1,billing:1,bookmark:1,search:1,pages:1,'頻道清單':1,mokagiWIKI:1,'會員系統說明':1};
+        /* idx|2026-10-24 18:25(HK)|非 admin 可見清單加入自助頁原型|避免 reveal() 先隱藏、矩陣放行後仍被覆蓋 */
+        var _allow={room:1,billing:1,bookmark:1,search:1,pages:1,'頻道清單':1,mokagiWIKI:1,'會員系統說明':1,'自助頁原型':1};
         for(_k=0;_k<_all.length;_k++){
           var _b=_all[_k];
           if(_b.id==='agentInfoBtn'||_b.id==='notebookBtn'){ _b.classList.remove('mok-mh'); continue; }
@@ -329,6 +373,8 @@
       }
     }
   }
+  /* idx|2026-10-23 21:05(HK)|身分判定完成即派發事件|供 main.js 依 admin／會員身分套右側工作區預設頁；不改任何既有可見性邏輯 */
+  try { window.dispatchEvent(new CustomEvent('mok:perm', { detail: { is_admin: !!on, logged_in: !!(data && data.logged_in) } })); } catch (e) {}
   window.MOK_LOGGED_IN = false;
   reveal(false, null);
   window.MOK_refreshAdmin = function(){
@@ -378,7 +424,8 @@
       /* idx|2026-10-19 15:12(HK)：先取隱藏集再渲染，避免隱藏頁閃現 */
       Promise.all([
         fetch('/static/channels.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;}),
-        fetch('/static/channel_visibility.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;})
+        /* idx|20261022_2355(HK)：原抓 /static/channel_visibility.json —— 該檔 2026-10-21 已移出公開 static（避免外洩會員路徑），只剩 404，隱藏集永遠為空|改抓公開 feed 的 hidden 欄位（main.js 同一來源），消除 console 404 並令首屏渲染即尊重隱藏|*/
+        fetch('/static/channel_feed.json?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.ok?r.json():null;}).catch(function(){return null;})
       ]).then(function(res){
         var a=(res[1]&&res[1].hidden)||[],i,k;_hid={};
         for(i=0;i<a.length;i++){k=np(a[i]);if(k)_hid[k]=1;}
@@ -426,5 +473,32 @@
   function boot(){ tick(); setInterval(tick, 20000); }
   if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',boot);}else{boot();}
 })();</script>
+    {#- 主頁覆蓋層：會員自訂區塊（純文字；Jinja 自動轉義，不信任寫入端） -#}
+    {% if page_overlay and page_overlay.blocks %}
+    <section id="mokPageBlocks" aria-label="我的主頁區塊">
+      <div class="mok-pb-head" role="button" tabindex="0" aria-expanded="true" aria-controls="mokPbBody">
+        <span class="mok-pb-name">我的主頁</span>
+        <span class="mok-pb-count">{{ page_overlay.blocks | length }}</span>
+        <span class="mok-pb-chev" aria-hidden="true">▾</span>
+      </div>
+      <div class="mok-pb-body" id="mokPbBody">
+        {% for b in page_overlay.blocks %}
+        <article class="mok-pb-card" data-block-id="{{ b.id }}">
+          {% if b.title %}<h3 class="mok-pb-card-title">{{ b.title }}</h3>{% endif %}
+          {% if b.text %}<p class="mok-pb-card-text">{{ b.text }}</p>{% endif %}
+          {% if b.author and b.author != page_overlay.tenant %}<div class="mok-pb-card-by">by {{ b.author }}</div>{% endif %}
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+    <script>(function(){var el=document.getElementById('mokPageBlocks');if(!el)return;
+    var K='mok_page_blocks_collapsed',h=el.querySelector('.mok-pb-head');
+    function apply(c){el.classList.toggle('is-collapsed',!!c);if(h)h.setAttribute('aria-expanded',c?'false':'true');}
+    var st=null;try{st=localStorage.getItem(K);}catch(e){}
+    apply(st===null?(window.innerWidth<=768):(st==='1'));
+    function flip(){var c=!el.classList.contains('is-collapsed');apply(c);try{localStorage.setItem(K,c?'1':'0');}catch(e){}}
+    if(h){h.addEventListener('click',flip);h.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();flip();}});}
+    })();</script>
+    {% endif %}
 </body>
 </html>

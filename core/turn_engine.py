@@ -25,6 +25,33 @@ import importlib as _il
 _mk = _il.import_module("moka" + "gi")
 globals().update({_k: _v for _k, _v in vars(_mk).items() if not _k.startswith("__")})
 
+# ── [indexPage|主人批准：歷史重載後只剩一大片連續文字，看不出「幾多輪」|新增 join_iteration_replies()／ITER_REPLY_SEP：多輪回覆以分隔線併合，單輪回覆逐字不變|2026-10-27 18:16:00 HK] ──
+#    只用最終合併一處，不動各輪產生點；分隔樣式可用環境變數 MOK_iter_sep 覆寫（預設 ---，gfm 渲染為 <hr>）。
+ITER_REPLY_SEP = (os.environ.get("MOK_iter_sep") or "---").strip() or "---"
+
+
+def join_iteration_replies(parts) -> str:
+    """把各輪迭代的回覆併成一段，輪與輪之間插入分隔線。
+
+    - 空／None 片段略過（舊寫法會留下多餘空行）
+    - 片段本身已帶分隔線則不重複插入
+    - 只有一段時輸出與舊行為逐字相同；完全沒有片段回空字串（交由呼叫端填「（無回覆）」）
+    """
+    _sep = "\n\n" + ITER_REPLY_SEP + "\n\n"
+    _out = ""
+    for _p in (parts or []):
+        _t = str(_p or "").strip()
+        if not _t:
+            continue
+        if not _out:
+            _out = _t
+        elif _out.endswith(ITER_REPLY_SEP) or _t.startswith(ITER_REPLY_SEP):
+            _out = _out.rstrip() + "\n\n" + _t
+        else:
+            _out += _sep + _t
+    return _out
+
+
 # ===== 以下為自來源模組原封不動搬移的回合運算 =====
 # ── [indexPage|2026-10-19 22:05:00 HK|改多輪 messages：最近 N 輪原文以 user/assistant 逐條放進 messages，
 #    取代原本塞進單一 prompt 的文字區塊；system 逐字不動，前綴（system＋既有輪次）可命中上游 prompt cache。
@@ -122,6 +149,21 @@ async def process_message(
     memory_recall_count = int(agent_config.get("MOK_MEMORY_RECALL_COUNT", 3))
     max_iterations = int(agent_config.get("MOK_max_iterations", 10))
 
+    # ★ token女 2026-11-14：③ 訪客／免費會員分層（主人語音核定 🎤4🎤5🎤7）
+    #   tier 未設定（VIP／admin／CLI／對外API）→ _tier_kw 空、max_iterations 原值不動，
+    #   行為與改動前 100% 相同。收費金額（①）與 token 表（④）一律不碰。
+    try:
+        import tier_policy as _tier
+    except Exception:
+        _tier = None
+    _tier_kw = {}
+    if _tier is not None and _tier.current():
+        max_iterations = _tier.max_iterations(max_iterations)
+        _tier_kw = {"disable_thinking": True}
+        _np = _tier.num_predict()
+        if _np:
+            _tier_kw["num_predict"] = _np
+
     from logger import WorkflowLogger
     # 為本次會話創建一個日誌記錄器（不使用 goal，因為是普通對話）
 
@@ -200,8 +242,22 @@ async def process_message(
     except Exception:
         _ext_guard = None
 
+    def _note_progress(tag=""):
+        # [稚|2026-10-31|B] 回合有進展就通知准入閘心跳續命；工具卡死時心跳自然停，
+        # 該 agent 的唯一名額便會在約 HB_STALE_SEC 後被回收，不再永久「進行中」。
+        try:
+            import global_gate as _gg
+            try:
+                _ag = (agent_config or {}).get("MOK_AGENT_NAME") or ""
+            except Exception:
+                _ag = ""
+            _gg.note_progress(_ag, tag)
+        except Exception:
+            pass
+
     async def _send(event: dict):
         nonlocal pending_think, full_reply_collected, _done_sent, _reply_text_streamed
+        _note_progress((event or {}).get("type", ""))
 
         # L4：對外輸出防護（把「主人／侍女」等內部稱謂換成中性用語）
         if _ext_guard is not None:
@@ -593,7 +649,11 @@ async def process_message(
                         # 啟動任務恢復（僅在確認成功且任務存在時執行，會讀取最新的 messages）
                         if confirm_result and "✅" in confirm_result and task:
                             try:
-                                from job import run_task
+                                try:
+                                    from tool_bridge import get_tool as _get_tool
+                                    run_task = _get_tool("job").run_task
+                                except Exception:
+                                    from job import run_task
                                 resume_text = f"/continue {code} ✅ 已同意並執行完成，請繼續剛才的工作。"
                                 result = await run_task(user_id, agent_name, code, resume_text, stream_callback=_send)
                                 await _send({"type": "reply", "content": result})
@@ -671,7 +731,11 @@ async def process_message(
 
         if pending_resume_code:
             try:
-                from job import run_task
+                try:
+                    from tool_bridge import get_tool as _get_tool
+                    run_task = _get_tool("job").run_task
+                except Exception:
+                    from job import run_task
                 resume_text = f"/continue {pending_resume_code} {working_text.strip()}"
                 result = await run_task(user_id, agent_name, pending_resume_code, resume_text, stream_callback=_send)
                 await _send({"type": "reply", "content": result})
@@ -685,7 +749,11 @@ async def process_message(
         continue_code = extract_continue_command(working_text)
         if continue_code:
             try:
-                from job import run_task
+                try:
+                    from tool_bridge import get_tool as _get_tool
+                    run_task = _get_tool("job").run_task
+                except Exception:
+                    from job import run_task
                 result = await run_task(user_id, agent_name, continue_code, working_text, stream_callback=_send)
                 await _send({"type": "reply", "content": result})
                 await _send({"type": "done", "conv_id": None})
@@ -862,6 +930,16 @@ async def process_message(
         _tool_timeout_s = _lg.get_tool_timeout(agent_config) if _lg else 0.0
         _loop_ckpt = _lg.checkpoint_enabled(agent_config) if _lg else True
         _tool_fail_streak = {}
+        # [稚|2026-10-30|D2b] 回合累計：每次呼叫前上下文估算逐步累加（約等於實際重送 token 總量）
+        _turn_spend_tokens = 0
+        # [稚|2026-10-30|D1] 同工具＋同參數＋同結果 → 重複計數（空轉偵測）
+        _tool_repeat_sig = {}
+        _tool_repeat_hits = {}
+        try:
+            _tool_repeat_limit = int(float(str(agent_config.get("MOK_loop_repeat_limit", 3)).strip()))
+        except Exception:
+            _tool_repeat_limit = 3
+        _rep_trip = None
 
         # ===== P0-1/P0-2 上下文護欄（預設乾跑：只記錄、不改內容、不中斷） =====
         try:
@@ -873,8 +951,145 @@ async def process_message(
         except Exception:
             _cg = None
 
+        # [稚|2026-11-05|L1/L3] 空轉自愈與暫停自動續跑（主人 2026-11-05 批准）
+        _rep_self_heal = [0]
+        _auto_resume = [0]
+        try:
+            _self_heal_limit = int(float(str(agent_config.get("MOK_loop_selfheal_limit", 1)).strip()))
+        except Exception:
+            _self_heal_limit = 1
+        try:
+            _auto_resume_limit = int(float(str(agent_config.get("MOK_loop_autoresume_limit", 2)).strip()))
+        except Exception:
+            _auto_resume_limit = 2
+        if _self_heal_limit < 0:
+            _self_heal_limit = 0
+        if _auto_resume_limit < 0:
+            _auto_resume_limit = 0
+        _loop_trip_reason = [""]
         def _loop_over_deadline():
-            return _loop_deadline_s > 0 and (time.time() - _loop_start_ts) > _loop_deadline_s
+            # [稚|2026-10-30|D1] 空轉熔斷也走同一個出口：兩個分支只有一份定義，故此處統一代為判定
+            try:
+                if _rep_trip:
+                    _loop_trip_reason[0] = "工具 %s 連續 %d 次同參數同結果（空轉）" % (_rep_trip[0], _rep_trip[1])
+                    return True
+            except Exception:
+                pass
+            if _loop_deadline_s > 0 and (time.time() - _loop_start_ts) > _loop_deadline_s:
+                _loop_trip_reason[0] = "全域時間預算用盡"
+                return True
+            return False
+
+        async def _loop_guard_check(iteration):
+            """[稚|2026-11-05|L1/L3] 迴圈檢查點（取代原本直接 break 的 _loop_over_deadline）。
+
+            L1：空轉熔斷先自愈一次——清空重複計數、注入「換方法」提示，然後繼續跑。
+            L3：空轉自愈後再犯、或全域時間預算用盡 → 重置預算與計數自動續跑，上限 2 次。
+            回 True＝真的要收尾；回 False＝已處理，繼續迴圈。
+            註：工具連續失敗熔斷（真故障）不在此自動續跑。
+            """
+            nonlocal _rep_trip, _loop_start_ts
+            if not _loop_over_deadline():
+                return False
+            _reason = _loop_trip_reason[0] or "全域時間預算用盡"
+            _is_idle = "空轉" in _reason
+
+            def _reset_idle_state():
+                try:
+                    for _k in list(_tool_repeat_hits.keys()):
+                        _tool_repeat_hits[_k] = 0
+                    _tool_repeat_sig.clear()
+                except Exception:
+                    pass
+                try:
+                    _loop_trip_reason[0] = ""
+                except Exception:
+                    pass
+
+            # ---- L1：空轉先自愈一次（換方法，不立即收尾）----
+            if _is_idle and _rep_self_heal[0] < _self_heal_limit:
+                _rep_self_heal[0] += 1
+                _rep_trip = None
+                _reset_idle_state()
+                _hint = (
+                    "【護欄自動提示｜非主人發言】你剛才連續多次用同一個工具、同一組參數、得到完全相同的結果，"
+                    "已被判定為空轉（" + _reason + "）。重複計數已清空，請立即換方法，不要重送同一條指令。"
+                    "可行做法：① 先讀回真實狀態（ls / cat 確認檔案或目錄是否已存在）再決定下一步；"
+                    "② 改用另一種工具或另一條路徑；③ 若這步其實已完成，直接前進下一步，不要再驗證同一件事。")
+                try:
+                    messages.append({"role": "user", "content": _hint})
+                except Exception:
+                    pass
+                try:
+                    await _send({"type": "reply", "content": "🩹 空轉自愈（第 %d/%d 次）：%s。已注入換方法提示，繼續執行。" % (_rep_self_heal[0], _self_heal_limit, _reason)})
+                except Exception:
+                    pass
+                try:
+                    _note_progress("loop_self_heal")
+                except Exception:
+                    pass
+                return False
+
+            # ---- L3a：空轉自愈後再犯 → 自動續跑 ----
+            if _is_idle and _auto_resume[0] < _auto_resume_limit:
+                _auto_resume[0] += 1
+                _rep_trip = None
+                _reset_idle_state()
+                _rep_self_heal[0] = 0
+                _loop_start_ts = time.time()
+                _hint = (
+                    "【護欄自動提示｜非主人發言】上一段因空轉（" + _reason + "）已暫停，系統已自動續跑"
+                    "（第 %d/%d 次），時間預算已重置。請不要重複剛才那條指令，直接換方法或前進下一步。"
+                    % (_auto_resume[0], _auto_resume_limit))
+                try:
+                    messages.append({"role": "user", "content": _hint})
+                except Exception:
+                    pass
+                try:
+                    save_pending_task(user_id, messages, text, max_iterations, iteration,
+                                      agent_name, continue_code=task_code, status="running")
+                except Exception:
+                    pass
+                try:
+                    await _send({"type": "reply", "content": "🔁 已自動續跑（第 %d/%d 次）：%s。時間預算已重置。" % (_auto_resume[0], _auto_resume_limit, _reason)})
+                except Exception:
+                    pass
+                try:
+                    _note_progress("loop_auto_resume")
+                except Exception:
+                    pass
+                return False
+
+            # ---- L3b：全域時間預算用盡 → 自動續跑 ----
+            if _reason.startswith("全域時間預算用盡") and _auto_resume[0] < _auto_resume_limit:
+                _auto_resume[0] += 1
+                _rep_self_heal[0] = 0
+                _loop_start_ts = time.time()
+                _loop_trip_reason[0] = ""
+                _hint = (
+                    "【護欄自動提示｜非主人發言】上一段已用完單回合時間預算，系統已自動續跑"
+                    "（第 %d/%d 次），時間預算已重置。請直接接續未完成的工作，不要重做已完成的部分。"
+                    % (_auto_resume[0], _auto_resume_limit))
+                try:
+                    messages.append({"role": "user", "content": _hint})
+                except Exception:
+                    pass
+                try:
+                    save_pending_task(user_id, messages, text, max_iterations, iteration,
+                                      agent_name, continue_code=task_code, status="running")
+                except Exception:
+                    pass
+                try:
+                    await _send({"type": "reply", "content": "🔁 已自動續跑（第 %d/%d 次）：全域時間預算已重置。" % (_auto_resume[0], _auto_resume_limit)})
+                except Exception:
+                    pass
+                try:
+                    _note_progress("loop_auto_resume")
+                except Exception:
+                    pass
+                return False
+
+            return True
 
         async def _loop_checkpoint(iteration):
             if not _loop_ckpt:
@@ -888,6 +1103,11 @@ async def process_message(
         async def _loop_guard_stop(reason, iteration):
             """deadline / 熔斷觸發：存進度 → 送進度報告（呼叫處負責 break）。"""
             try:
+                if _loop_trip_reason[0] and reason.startswith("全域時間預算用盡"):
+                    reason = _loop_trip_reason[0]
+            except Exception:
+                pass
+            try:
                 save_pending_task(user_id, messages, text, max_iterations, iteration,
                                   agent_name, continue_code=task_code, status="paused")
             except Exception as _e:
@@ -899,6 +1119,60 @@ async def process_message(
                 _msg = "⏳ 已自動收尾（%s）。" % reason
             await _send({"type": "reply", "content": _msg})
             final_reply_parts.append(_msg)
+            return True
+
+        # ★ token女 2026-11-14：② 呼叫前預檢（主人核定）
+        #   問題：後置監看每 2 秒才掃一次，而單次呼叫可吃 2.7 萬 token；
+        #         實測 199,692 已貼上限仍然再燒 26,935 → 226,627（溢出 13.3%）。
+        #   修法：每次呼叫前用「上下文估值＋本回合已用累計」判斷，超標即收尾，
+        #         不再先燒後攔。tier 未設定 → 立即 return False（零行為）。
+        _tier_spent = [0]
+        _tier_instr_done = [False]
+
+        def _tier_ctx_est():
+            try:
+                if _cg is not None:
+                    _v = int(_cg.estimate_messages_tokens(messages) or 0)
+                    if _v > 0:
+                        return _v
+            except Exception:
+                pass
+            try:
+                return int(_tier.estimate_tokens(messages) or 0)
+            except Exception:
+                return 0
+
+        async def _tier_preflight(iteration):
+            if _tier is None:
+                return False
+            _pol = _tier.current()
+            if not _pol:
+                return False
+            # 回覆字數規格：本回合第一次呼叫前注入一次（不分層不會進來）
+            if not _tier_instr_done[0]:
+                _tier_instr_done[0] = True
+                try:
+                    _ins = _tier.reply_instruction()
+                    if _ins and messages and isinstance(messages[0], dict) \
+                            and messages[0].get("role") == "system":
+                        messages[0]["content"] = str(messages[0].get("content") or "") + _ins
+                except Exception:
+                    pass
+            _cap = int(_pol.get("token_cap") or 0)
+            if _cap <= 0:
+                return False
+            _est = _tier_ctx_est()
+            _proj = _tier_spent[0] + _est
+            if _proj <= _cap:
+                _tier_spent[0] = _proj
+                return False
+            try:
+                print("[tier_policy] 呼叫前預檢收尾 tier=%s 預估=%d 上限=%d 第%d輪"
+                      % (_pol.get("tier"), _proj, _cap, iteration + 1))
+            except Exception:
+                pass
+            await _loop_guard_stop(
+                "免費額度已用盡（預估 %d / 上限 %d），已在呼叫前收尾" % (_proj, _cap), iteration)
             return True
 
         def _loop_note_tool_result(tname, raw):
@@ -921,19 +1195,70 @@ async def process_message(
                 pass
             return None
 
-        async def _loop_call_tool(handler, tool_args, uid, cfg, tname):
-            """P1：單一工具呼叫加可配置逾時上限（MOK_tool_timeout>0 才生效）。"""
-            if not _tool_timeout_s or _tool_timeout_s <= 0:
-                return await call_tool_handler(handler, tool_args, uid, agent_config=cfg)
+        def _loop_note_tool_sig(tname, targs, raw):
+            """[稚|2026-10-30|D1] 同工具＋同參數＋同結果才算重複；達門檻回 (工具名, 次數)。
+
+            只用「工具名＋參數」會誤殺 read_file 同檔不同行、exec 同指令不同狀態的正常重試，
+            所以第三個維度必須是「結果 hash 相同」，才證明是真空轉。
+            """
             try:
+                if _tool_repeat_limit <= 0:
+                    return None
+                import hashlib as _hs
+                try:
+                    _a = json.dumps(targs, ensure_ascii=False, sort_keys=True)
+                except Exception:
+                    _a = str(targs)
+                _r = raw if isinstance(raw, str) else str(raw)
+                _h = _hs.sha1(("%s|%s|%s" % (tname, _a, _r[:4000])).encode("utf-8", "ignore")).hexdigest()
+                if _tool_repeat_sig.get(tname) == _h:
+                    _tool_repeat_hits[tname] = _tool_repeat_hits.get(tname, 1) + 1
+                else:
+                    _tool_repeat_sig[tname] = _h
+                    _tool_repeat_hits[tname] = 1
+                if _tool_repeat_hits.get(tname, 0) >= _tool_repeat_limit:
+                    return (tname, _tool_repeat_hits[tname])
+            except Exception:
+                pass
+            return None
+
+        async def _loop_call_tool_raw(handler, tool_args, uid, cfg, tname):
+            # [稚|2026-10-31|B] 逾時由「全域一個數」改為「逐工具判定」：
+            # 舊版未設定 MOK_tool_timeout 就等於 0 → 永不超時，工具一卡回合即永久「進行中」。
+            try:
+                if hasattr(_lg, "get_tool_timeout_for"):
+                    _tmo = _lg.get_tool_timeout_for(cfg, tname)
+                else:
+                    _tmo = _tool_timeout_s
+            except Exception:
+                _tmo = _tool_timeout_s
+            _note_progress("tool_start:" + str(tname))
+            try:
+                if not _tmo or _tmo <= 0:
+                    return await call_tool_handler(handler, tool_args, uid, agent_config=cfg)
                 import asyncio as _aio
                 return await _aio.wait_for(
                     call_tool_handler(handler, tool_args, uid, agent_config=cfg),
-                    timeout=_tool_timeout_s)
+                    timeout=_tmo)
             except Exception as _e:
                 if type(_e).__name__ == "TimeoutError":
-                    return "❌ 工具執行逾時（超過 %d 秒，已中止本工具）：%s" % (int(_tool_timeout_s), tname)
+                    print("[turn] 工具 %s 逾時 %.0fs，已中止本工具，回合繼續" % (str(tname), _tmo))
+                    return "❌ 工具執行逾時（超過 %d 秒，已中止本工具）：%s（回合已繼續，可換做法或縮小範圍重試）" % (int(_tmo), tname)
                 raise
+            finally:
+                _note_progress("tool_end:" + str(tname))
+
+        async def _loop_call_tool(handler, tool_args, uid, cfg, tname):
+            """[稚|2026-10-30|D1] 包住 _loop_call_tool_raw：每次工具回來都記指紋，達門檻即標記空轉。"""
+            nonlocal _rep_trip
+            _res = await _loop_call_tool_raw(handler, tool_args, uid, cfg, tname)
+            try:
+                _trip = _loop_note_tool_sig(tname, tool_args, _res)
+                if _trip:
+                    _rep_trip = _trip
+            except Exception:
+                pass
+            return _res
 
         # ---- 輔助：將 messages 轉為 Ollama 純文本 Prompt ----
         def format_messages_for_ollama(messages: list) -> str:
@@ -959,9 +1284,10 @@ async def process_message(
                 if (not _soul_in_loop) and iteration >= 1 and messages and messages[0]["role"] == "system":
                     messages[0]["content"] = agent_body_no_soul
                 # 🔧 發送輪次開始標記，讓前端可以分組渲染
+                _note_progress("iteration")
                 await _send({"type": "iteration_start", "iteration": iteration + 1, "total": max_iterations})
                 # ===== P0：迴圈開頭檢查全域時間預算 =====
-                if _loop_over_deadline():
+                if await _loop_guard_check(iteration):
                     await _loop_guard_stop("全域時間預算用盡", iteration)
                     break
                 # ===== P0-2：單回合 token 預算（預設乾跑：只記錄，不中斷） =====
@@ -976,6 +1302,31 @@ async def process_message(
                             break
                     except Exception:
                         pass
+                # ===== D2b：回合累計預算（主人 2026-10-30 拍板 300 萬軟 / 1200 萬硬，先 dry 24h）=====
+                if _cg is not None:
+                    try:
+                        _est = int((_tb or {}).get("est_tokens") or 0)
+                    except Exception:
+                        _est = 0
+                    if _est <= 0:
+                        try:
+                            _est = int(_cg.estimate_messages_tokens(messages) or 0)
+                        except Exception:
+                            _est = 0
+                    _turn_spend_tokens += _est
+                    try:
+                        _sp = _cg.check_turn_spend(_turn_spend_tokens, agent_config, user_id=user_id,
+                                                   agent_name=agent_name, iteration=iteration)
+                        if _sp and _sp.get("action") == "pause":
+                            await _loop_guard_stop(
+                                "本回合累計用量超標（約 %d / %d）" % (_sp["spent"], _sp["hard"]),
+                                iteration)
+                            break
+                    except Exception:
+                        pass
+                # ★ ② 呼叫前預檢（token女 2026-11-14）
+                if await _tier_preflight(iteration):
+                    break
                 # 調用流式 API（但我們不在此處流式輸出，而是收集後處理）
                 # 為了流式輸出自然語言，我們仍然使用 stream=True，但要收集 tool_calls。
                 # 這裡使用我們之前增強的 call_llm 流式（需要支持 tool_calls 事件）
@@ -985,7 +1336,8 @@ async def process_message(
                     tools_def=tool_defs,
                     stream=True,
                     temperature=0.7,
-                    agent_config=agent_config
+                    agent_config=agent_config,
+                    **_tier_kw
                 )
                 # 檢查是否為測試模式確認標記
                 if isinstance(stream_gen, str) and stream_gen.startswith("__NEED_CONFIRM__"):
@@ -1206,7 +1558,7 @@ async def process_message(
                 await _loop_checkpoint(iteration)
 
                 # ===== P0：工具回來後再檢查全域時間預算 =====
-                if _loop_over_deadline():
+                if await _loop_guard_check(iteration):
                     await _loop_guard_stop("全域時間預算用盡", iteration)
                     break
 
@@ -1263,9 +1615,10 @@ async def process_message(
                 if (not _soul_in_loop) and iteration >= 1 and messages and messages[0]["role"] == "system":
                     messages[0]["content"] = agent_body_no_soul
                 # 🔧 發送輪次開始標記，讓前端可以分組渲染
+                _note_progress("iteration")
                 await _send({"type": "iteration_start", "iteration": iteration + 1, "total": max_iterations})
                 # ===== P0：迴圈開頭檢查全域時間預算 =====
-                if _loop_over_deadline():
+                if await _loop_guard_check(iteration):
                     await _loop_guard_stop("全域時間預算用盡", iteration)
                     break
                 # ===== P0-2：單回合 token 預算（預設乾跑：只記錄，不中斷） =====
@@ -1280,6 +1633,26 @@ async def process_message(
                             break
                     except Exception:
                         pass
+                # ===== D2b：回合累計預算（Ollama 分支，預設乾跑只記錄）=====
+                if _cg is not None:
+                    try:
+                        _est = int(_cg.estimate_messages_tokens(messages) or 0)
+                    except Exception:
+                        _est = 0
+                    _turn_spend_tokens += _est
+                    try:
+                        _sp = _cg.check_turn_spend(_turn_spend_tokens, agent_config, user_id=user_id,
+                                                   agent_name=agent_name, iteration=iteration)
+                        if _sp and _sp.get("action") == "pause":
+                            await _loop_guard_stop(
+                                "本回合累計用量超標（約 %d / %d）" % (_sp["spent"], _sp["hard"]),
+                                iteration)
+                            break
+                    except Exception:
+                        pass
+                # ★ ② 呼叫前預檢（token女 2026-11-14）
+                if await _tier_preflight(iteration):
+                    break
                 # 將 messages 轉為純文本 Prompt
                 prompt_text = format_messages_for_ollama(messages)
                 
@@ -1292,7 +1665,8 @@ async def process_message(
                     stream=True,
                     temperature=0.7,
                     agent_config=agent_config,
-                    include_soul=False
+                    include_soul=False,
+                    **_tier_kw
                 )
                 # 檢查是否為測試模式確認標記
                 if isinstance(stream_gen, str) and stream_gen.startswith("__NEED_CONFIRM__"):
@@ -1448,7 +1822,7 @@ async def process_message(
                 await _loop_checkpoint(iteration)
 
                 # ===== P0：工具回來後再檢查全域時間預算 =====
-                if _loop_over_deadline():
+                if await _loop_guard_check(iteration):
                     await _loop_guard_stop("全域時間預算用盡", iteration)
                     break
 
@@ -1467,7 +1841,8 @@ async def process_message(
 
         # ===== 最後保存歷史 =====
         if not final_reply_text and final_reply_parts:
-            final_reply_text = "\n".join(final_reply_parts)
+            # [indexPage|主人批准：輪次之間要有可見分隔|改以 join_iteration_replies() 併合多輪回覆（單輪逐字不變）|2026-10-27 18:16:00 HK]
+            final_reply_text = join_iteration_replies(final_reply_parts)
         if not final_reply_text:
             final_reply_text = "（無回覆）"
 

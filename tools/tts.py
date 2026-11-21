@@ -57,8 +57,23 @@ AVAILABLE_VOICES = {
     "yunxi":    "zh-CN-YunxiNeural",      # 青年男聲
     "yunyang":  "zh-CN-YunyangNeural",    # 男聲新聞播音
     "xiaohan":  "zh-CN-XiaohanNeural",    # 女聲溫柔
-    "cantonese": "zh-HK-HiuGaaiNeural",   # 粵語女聲
+    "cantonese": "zh-HK-HiuGaaiNeural",   # 粵語女聲（成熟朗讀腔）
     "gaam":     "zh-HK-HiuGaaiNeural",    # 粵語（同上）
+    "hiukaan":  "zh-HK-HiuMaanNeural",    # 粵語女聲（較年輕）2026-11-21 開放對比
+    "wanlung":  "zh-HK-WanLungNeural",    # 粵語男聲 2026-11-21 開放對比
+}
+
+# ---------- 語氣預設（mood → edge-tts prosody）----------
+# idx|主人要求「語氣版（0 成本即時）」；原因：原本 Communicate 只傳 voice，
+# 整段同一語速音高，聽感像木頭|新增 mood 表，只調 rate/pitch/volume，不換引擎、不加成本|2026-11-19 00:42:00 (香港)
+# 只要改這裡就能調全平台預設語氣；voice 選擇不受影響。
+DEFAULT_MOOD = "gentle"
+MOODS = {
+    "gentle":  {"rate": "-8%",  "pitch": "-2Hz", "volume": "+0%", "label": "溫柔安靜"},
+    "happy":   {"rate": "+6%",  "pitch": "+3Hz", "volume": "+0%", "label": "輕快"},
+    "serious": {"rate": "-12%", "pitch": "-4Hz", "volume": "+0%", "label": "慎重壓低"},
+    "excited": {"rate": "+12%", "pitch": "+5Hz", "volume": "+4%", "label": "昂揚"},
+    "neutral": {"rate": "+0%",  "pitch": "+0Hz", "volume": "+0%", "label": "平鋪直述"},
 }
 
 PLUGIN_INFO = {
@@ -77,24 +92,9 @@ PLUGIN_INFO = {
     "tool_schema": {
         "name": "tts",
         "description": (
-            "文字轉語音工具：使用 Microsoft Edge TTS 將文字轉換為自然流暢的語音 MP3。"
-            "Telegram 環境下透過 Bot API 發送語音消息；Web 環境下回傳可直接播放的語音 URL。\n\n"
-            "【功能】給定一段文字，生成語音檔案並發送（Telegram）或回傳語音 URL（Web）。\n"
-            "支援多種語音角色（女聲、男聲、粵語等）。\n\n"
-            "【返回格式】\n"
-            "- Telegram 成功：{\"success\": true, \"message\": \"語音已透過 Telegram 發送 ✅\", \"voice\": ..., \"text_length\": ...}\n"
-            "- Web 成功：{\"success\": true, \"mode\": \"web\", \"url\": \"/static/tts/xxx.mp3\", \"voice\": ..., \"text_length\": ...}（前端可直接播放該 URL）\n"
-            "- 失敗時返回 JSON：{\"success\": false, \"error\": \"錯誤訊息\"}\n\n"
-            "【語音角色】\n"
-            "- xiaoxiao（預設）：年輕甜美女聲，活潑可愛\n"
-            "- xiaoyi：小女孩聲，更幼嫩\n"
-            "- yunxi：青年男聲\n"
-            "- yunyang：男聲新聞播音\n"
-            "- cantonese/gaam：粵語女聲\n\n"
-            "【注意】\n"
-            "- 需要 Telegram 環境才能發送語音（Web 版無法接收語音）\n"
-            "- 文字長度建議少於 500 字，過長可能被 Telegram 限制\n"
-            "- 依賴 edge-tts 庫，若未安裝會自動提示"
+            "文字轉語音（Microsoft Edge TTS），輸出自然 MP3。Telegram 下直接發語音訊息；Web 下回傳可直接播放的語音 URL。\n\n"
+            "【語音角色】xiaoxiao（預設，年輕甜美女聲）、xiaoyi（小女孩）、yunxi（青年男聲）、yunyang（新聞男聲）、cantonese／gaam（粵語女聲）。\n\n"
+            "【注意】文字建議少於 500 字，過長可能被平台限制；Web 版只回 URL，不能接收語音。"
         ),
         "parameters": {
             "type": "object",
@@ -106,12 +106,39 @@ PLUGIN_INFO = {
                 "voice": {
                     "type": "string",
                     "description": "語音角色名稱（可選）。可用值：xiaoxiao（年輕女聲）、xiaoyi（小女孩）、yunxi（男聲）、cantonese（粵語）。預設為 xiaoxiao。"
+                },
+                "mood": {
+                    "type": "string",
+                    "description": "語氣（可選）。gentle（預設，溫柔安靜）、happy（輕快）、serious（慎重壓低）、excited（昂揚）、neutral（平鋪）。只調語速音高音量，不額外計費。",
+                    "enum": ["gentle", "happy", "serious", "excited", "neutral"]
                 }
             },
             "required": ["text"]
         }
     }
 }
+
+
+# ---------- 計量（2026-10-25 token女）----------
+def _record_tts_usage(n_chars, voice=""):
+    """回報本次 TTS 的「字數」給 billing；定價與扣款不在這裡決定（見 core/價目表.json）。
+
+    任何失敗一律吞掉回 0：計量絕不可拖垮語音生成。billable=false 時 billing 回 0 點。
+    """
+    try:
+        n = int(n_chars or 0)
+        if n <= 0:
+            return 0.0
+        try:
+            from billing import record as _rec
+        except Exception:
+            _core = os.path.join(os.path.expanduser("~"), ".mok", "core")
+            if _core not in sys.path:
+                sys.path.insert(0, _core)
+            from billing import record as _rec
+        return _rec("tts_char", n, meta={"voice": voice})
+    except Exception:
+        return 0.0
 
 
 def _read_agent_token(path):
@@ -223,29 +250,216 @@ def _resolve_voice(voice_name):
     return AVAILABLE_VOICES.get(voice_name, DEFAULT_VOICE)
 
 
-def _web_audio_dir():
-    """Web 模式語音存放目錄：~/.mok/html/static/tts（由 mok_web 的 /static 提供）。
-    mok_web 的 static_folder = <BASE_DIR>/static，BASE_DIR = ~/.mok/html。"""
+def _resolve_mood(mood_name):
+    """解析語氣名稱到 prosody 參數。
+    idx|同上（語氣版）|新增 mood 解析，未知值一律回 DEFAULT_MOOD，永不因語氣而失敗|2026-11-19 00:43:00 (香港)"""
+    key = (mood_name or "").lower().strip()
+    if key in ("off", "none", "預設", "default"):
+        key = "neutral"
+    if key not in MOODS:
+        key = DEFAULT_MOOD
+    return key, MOODS[key]
+
+
+# ---------- 原聲克隆引擎（VoxCPM，opt-in）----------
+# idx|主人指定稚每次回覆都用新粵語原聲做聲底；原因：edge-tts 只有整段
+# rate/pitch/volume，做不出句內情感，而每個 agent 本身已有 外觀/原聲.mp3|
+# 新增 clone 引擎：僅當「呼叫參數 engine=voxcpm」或該 agent 設定
+# MOK_TTS_ENGINE=voxcpm 時啟用；參考音用 外觀/原聲.mp3，逐字稿用
+# 外觀/原聲.txt（ultimate_cloning 需要），失敗一律回退 edge-tts，
+# 未啟用的 agent 行為完全不變|2026-11-19 06:54:00 (香港)
+VOXCPM_BASE = "https://openbmb-voxcpm-demo.hf.space/gradio_api"
+CLONE_CTRL_DEFAULT = "語氣自然、有感情"
+_CLONE_REF_CACHE = {}   # agent -> (ref mtime, 伺服器上傳路徑)
+
+
+def _mok_agent_dir(agent_name):
+    """agent 房間路徑（跟 MOKAGI_HOME 走，不寫死路徑）"""
+    home = (os.environ.get("MOKAGI_HOME", "mok") or "mok").strip()
+    return os.path.expanduser(f"~/.{home}/agent/{agent_name}")
+
+
+def _clone_cfg(agent_name):
+    """讀該 agent 的 .<name> 設定，只取兩個克隆用鍵；讀不到回 {}（不拋錯）"""
+    if not agent_name:
+        return {}
+    cfg = {}
+    try:
+        with open(os.path.join(_mok_agent_dir(agent_name), f".{agent_name}"),
+                  encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k in ("MOK_TTS_ENGINE", "MOK_TTS_CLONE_CTRL"):
+                    cfg[k] = v.strip()
+    except OSError:
+        return {}
+    return cfg
+
+
+# idx|主人指示（2026-11-21）|「房間有原聲就一定用原聲 + 情緒語氣」：
+# 由 opt-in 改為 opt-out —— 只要 外觀/原聲.mp3 存在就用原聲克隆，不必再寫
+# MOK_TTS_ENGINE=voxcpm；要關閉請在 .<agent> 寫 MOK_TTS_ENGINE=edge。
+# 同時把 mood 併進控制指令，令克隆也做出情緒變化（原本 ctrl 固定，等於無語氣）。
+# 失敗一律回退 edge-tts，並在回傳 engine 欄位誠實標示走哪條路。
+CLONE_OFF = ("edge", "off", "none", "false", "0", "關閉", "停用")
+CLONE_ON = ("voxcpm", "clone", "原聲")
+MOOD_CLONE_HINT = {
+    "gentle": "語氣溫柔、輕聲、帶關切",
+    "happy": "語氣明快、帶笑意",
+    "serious": "語氣慎重、放慢、壓低",
+    "excited": "語氣昂揚、有活力",
+    "neutral": "",
+}
+
+
+def _resolve_clone(engine_name, agent_name, agent_config, mood=None):
+    """決定是否走原聲克隆。回 dict 表示要克隆；回 None 表示用 edge-tts。
+
+    優先次序：顯式 engine 參數 > .<agent> 的 MOK_TTS_ENGINE > 有原聲即克隆。
+    agent 名來源：呼叫參數 > agent_config 的 MOK_AGENT_NAME（LLM 工具呼叫走這條）。
+    """
+    agent = (agent_name or "").strip()
+    if not agent and isinstance(agent_config, dict):
+        agent = (agent_config.get("MOK_AGENT_NAME") or "").strip()
+    if not agent:
+        return None
+    cfg = _clone_cfg(agent)
+    eng = (engine_name or cfg.get("MOK_TTS_ENGINE") or "").strip().lower()
+    if eng in CLONE_OFF:
+        return None
+    ref = os.path.join(_mok_agent_dir(agent), "外觀", "原聲.mp3")
+    if not os.path.exists(ref):
+        return None
+    prompt = ""
+    try:
+        with open(os.path.join(_mok_agent_dir(agent), "外觀", "原聲.txt"),
+                  encoding="utf-8") as f:
+            prompt = f.read().strip()
+    except OSError:
+        prompt = ""
+    ctrl = (cfg.get("MOK_TTS_CLONE_CTRL") or CLONE_CTRL_DEFAULT).strip()
+    hint = MOOD_CLONE_HINT.get((mood or "").strip().lower(), "")
+    if hint:
+        ctrl = "%s，%s" % (ctrl, hint)
+    return {
+        "agent": agent,
+        "ref": ref,
+        "prompt": prompt,
+        "ctrl": ctrl,
+    }
+
+
+def _clone_once(text, spec, out_path):
+    """單次嘗試：用 VoxCPM 以 agent 原聲生成語音；成功回 True。"""
+    import subprocess
+    import hashlib
+    import urllib.request
+    try:
+        ref = spec["ref"]
+        mtime = os.path.getmtime(ref)
+        hit = _CLONE_REF_CACHE.get(spec["agent"])
+        server_path = hit[1] if (hit and hit[0] == mtime) else None
+        if not server_path:
+            tag = hashlib.md5(spec["agent"].encode("utf-8")).hexdigest()[:8]
+            wav = os.path.join(tempfile.gettempdir(), f"voxcpm_ref_{tag}.wav")
+            subprocess.run(["ffmpeg", "-y", "-i", ref, "-ac", "1", "-ar", "16000", wav],
+                           check=True, capture_output=True, timeout=120)
+            out = subprocess.run(
+                ["curl", "-s", "-X", "POST", VOXCPM_BASE + "/upload",
+                 "-F", "files=@" + wav, "-A", "Mozilla/5.0"],
+                capture_output=True, text=True, timeout=180).stdout
+            server_path = json.loads(out)[0]
+            _CLONE_REF_CACHE[spec["agent"]] = (mtime, server_path)
+        prompt = spec.get("prompt") or ""
+        ref_data = {
+            "path": server_path,
+            "url": VOXCPM_BASE + "/file=" + server_path,
+            "orig_name": "ref.wav",
+            "meta": {"_type": "gradio.FileData"},
+        }
+        payload = {"data": [text, spec["ctrl"], ref_data, bool(prompt), prompt, 2.0, False, False]}
+        req = urllib.request.Request(
+            VOXCPM_BASE + "/call/generate",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            event_id = json.loads(r.read().decode("utf-8"))["event_id"]
+        audio_url = None
+        poll = urllib.request.Request(VOXCPM_BASE + "/call/generate/" + event_id,
+                                      headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(poll, timeout=300) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "ignore").strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    chunk = json.loads(line[5:].strip())
+                except Exception:
+                    continue
+                if isinstance(chunk, list) and chunk and isinstance(chunk[0], dict) and chunk[0].get("url"):
+                    audio_url = chunk[0]["url"]
+                    break
+        if not audio_url:
+            return False
+        urllib.request.urlretrieve(audio_url, out_path)
+        return os.path.exists(out_path) and os.path.getsize(out_path) > 100
+    except Exception as e:
+        logger.warning(f"[TTS] 原聲克隆失敗，回退 edge-tts: {e}")
+        return False
+
+
+def _clone_generate(text, spec, out_path):
+    """對外入口：HF Space 偶爾回 complete 但無 url（實測 1/5），失敗重試兩次；
+    三次全失敗才回 False，由呼叫端回退 edge-tts。"""
+    import time
+    for attempt in range(3):
+        if _clone_once(text, spec, out_path):
+            return True
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    return False
+
+
+def _tts_root():
+    """Web 私密語音根目錄：~/.mok/html/tts_private。
+    2026-10-25（衍）：刻意不放在 html/static 之下——static 由 nginx/Flask 直出，不能存私人語音。"""
     mok_home = (os.environ.get("MOKAGI_HOME", "mok") or "mok").strip()
-    d = os.path.expanduser(f"~/.{mok_home}/html/static/tts")
+    d = os.path.expanduser(f"~/.{mok_home}/html/tts_private")
     os.makedirs(d, exist_ok=True)
     return d
 
 
-def _publish_web_audio(mp3_path):
-    """把生成的 MP3 移入靜態目錄，回傳可直接播放的相對 URL；失敗回 None。"""
+def _owner_key(chat_id):
+    """把會員身分轉成不可逆的目錄名：不外洩帳號，且每位會員一間獨立房間。"""
+    import hashlib
+    raw = str(chat_id or "").strip() or "anonymous"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _publish_web_audio(mp3_path, chat_id=""):
+    """移入「該會員專屬」目錄，回傳需驗身分才能取的 URL；失敗回 None。
+
+    2026-10-25（衍）：原版所有會員混在 html/static/tts、由 nginx 直出，
+    任何人（含未登入）只要知道檔名就能下載收聽。改為一人一房間，
+    並由 mok_web 的 /tts/<key>/<file> 比對身分後才放行。
+    """
     import uuid
     import shutil
     try:
-        out_dir = _web_audio_dir()
-        fname = f"tts_{uuid.uuid4().hex[:12]}.mp3"
+        key = _owner_key(chat_id)
+        out_dir = os.path.join(_tts_root(), key)
+        os.makedirs(out_dir, exist_ok=True)
+        fname = f"tts_{uuid.uuid4().hex}.mp3"
         dest = os.path.join(out_dir, fname)
         shutil.move(mp3_path, dest)
         try:
-            os.chmod(dest, 0o644)
+            os.chmod(dest, 0o600)
         except OSError:
             pass
-        return f"/static/tts/{fname}"
+        return f"/tts/{key}/{fname}"
     except Exception as e:
         logger.error(f"[TTS] 發佈 Web 語音失敗: {e}")
         return None
@@ -262,10 +476,16 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
     # --- 解析參數 ---
     text = ""
     voice_name = None
+    mood_name = None   # idx|語氣版|新增 mood 參數（預設 gentle）|2026-11-19 00:44:00 (香港)
+    agent_name = None    # idx|原聲克隆|由呼叫端傳入 agent 名（/api/tts_say 會傳）|2026-11-19 06:55:00 (香港)
+    engine_name = None   # idx|原聲克隆|可顯式指定 voxcpm／edge；預設看該 agent 設定|2026-11-19 06:55:00 (香港)
 
     if isinstance(args, dict):
         text = args.get("text", "") or args.get("args", "") or ""
         voice_name = args.get("voice", None)
+        mood_name = args.get("mood", None)
+        agent_name = args.get("agent", None)
+        engine_name = args.get("engine", None)
     elif isinstance(args, str):
         args_stripped = args.strip()
         # 嘗試解析 JSON
@@ -275,6 +495,9 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
                 if isinstance(parsed, dict):
                     text = parsed.get("text", "") or ""
                     voice_name = parsed.get("voice", None)
+                    mood_name = parsed.get("mood", None)
+                    agent_name = parsed.get("agent", None)
+                    engine_name = parsed.get("engine", None)
             except (json.JSONDecodeError, TypeError):
                 text = args_stripped
         else:
@@ -303,8 +526,14 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
             "dependency_missing": "requests"
         }, ensure_ascii=False)
 
-    # --- 解析語音角色 ---
+    # --- 解析語音角色與語氣 ---
     voice = _resolve_voice(voice_name)
+    # idx|語氣版|優先次序：呼叫時指定 > 本 agent 設定 TTS_MOOD > 環境 MOK_TTS_MOOD > gentle
+    # 讓各 agent 可各自調語氣，不必改共用碼（不寫死）|2026-11-19 00:52:00 (香港)
+    if not mood_name and isinstance(agent_config, dict):
+        mood_name = agent_config.get("TTS_MOOD")
+    mood_name = mood_name or os.environ.get("MOK_TTS_MOOD") or DEFAULT_MOOD
+    mood, prosody = _resolve_mood(mood_name)
 
     # --- 決定發送方式：Telegram 或 Web（回傳語音 URL）---
     # 平台旗標：web 進來的一律走 Web 模式（會員帳號是數字，不可誤判為 TG chat_id）
@@ -337,11 +566,22 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
         fd, mp3_path = tempfile.mkstemp(suffix=".mp3", prefix="tts_")
         os.close(fd)
 
-        logger.info(f"[TTS] 生成語音: voice={voice}, text_len={len(text)}, path={mp3_path}")
+        logger.info(f"[TTS] 生成語音: voice={voice}, mood={mood}, text_len={len(text)}, path={mp3_path}")
 
-        # 使用 edge-tts 生成
-        communicate = edge_tts.Communicate(text, voice)
-        await communicate.save(mp3_path)
+        # idx|原聲克隆|先試該 agent 的原聲克隆；任何失敗一律回退 edge-tts，
+        # 絕不因克隆失敗而令回覆沒聲音|2026-11-19 06:56:00 (香港)
+        clone_spec = _resolve_clone(engine_name, agent_name, agent_config, mood)
+        cloned = bool(clone_spec) and _clone_generate(text, clone_spec, mp3_path)
+        engine_label = ("voxcpm-clone:" + clone_spec["agent"]) if cloned else "edge"
+        if cloned:
+            logger.info(f"[TTS] 原聲克隆完成: agent={clone_spec['agent']} size={os.path.getsize(mp3_path)}")
+        else:
+            # 使用 edge-tts 生成（idx|語氣版|把 mood 的 rate/pitch/volume 真正傳入 Communicate|2026-11-19 00:46:00 (香港)）
+            communicate = edge_tts.Communicate(
+                text, voice,
+                rate=prosody["rate"], pitch=prosody["pitch"], volume=prosody["volume"],
+            )
+            await communicate.save(mp3_path)
 
         file_size = os.path.getsize(mp3_path)
         logger.info(f"[TTS] 語音生成完成: size={file_size} bytes")
@@ -352,9 +592,12 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
                 "error": "語音生成失敗：檔案大小為 0。"
             }, ensure_ascii=False)
 
+        # 計量：按字數記帳（單點覆蓋 web 與 telegram 兩條路徑）
+        _record_tts_usage(len(text), voice)
+
         # --- Web 模式：發佈到靜態目錄並回傳可播放 URL ---
         if web_mode:
-            audio_url = _publish_web_audio(mp3_path)
+            audio_url = _publish_web_audio(mp3_path, chat_id)
             if not audio_url:
                 return json.dumps({
                     "success": False,
@@ -366,7 +609,9 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
                 "mode": "web",
                 "message": f"語音已生成：{audio_url}",
                 "url": audio_url,
-                "voice": voice,
+                "engine": engine_label,
+                "voice": (clone_spec["agent"] + "（原聲）") if cloned else voice,
+                "mood": mood,
                 "text_length": len(text),
                 "file_size": file_size
             }, ensure_ascii=False)
@@ -393,6 +638,7 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
                 "success": True,
                 "message": "語音已透過 Telegram 發送 ✅",
                 "voice": voice,
+                "mood": mood,
                 "text_length": len(text),
                 "file_size": file_size
             }, ensure_ascii=False)

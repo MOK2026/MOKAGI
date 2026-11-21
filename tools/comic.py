@@ -13,7 +13,10 @@ comic.py v2 - 動態漫畫式短劇生成工具（Ken Burns 推拉鏡頭 + 多�
     3. video_engine : ffmpeg zoompan 每格 Ken Burns 推拉 + drawtext 字幕 + xfade 轉場
     4. audio_engine : edge-tts 多角色配音（旁白+台詞）-> adelay/amix 混音
 
-輸出: ~/.mok/agent/影片女/design/comics/<標題>_<時間戳>.mp4
+輸出: 依身分三層落點（權威來源 core/output_router）
+      會員 -> ~/.mok/user/<帳號>/jobs/comics/<標題>_<時間戳>.mp4
+      訪客 -> ~/.mok/_tmp/anon/<sid>/jobs/comics/
+      admin-> ~/.mok/agent/<agent>/jobs/<今日>/comics/
 """
 import os
 import re
@@ -70,7 +73,36 @@ FONT_CANDIDATES = [
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 ]
 
-OUTPUT_DIR = os.path.expanduser("~/.mok/agent/影片女/design/comics")
+# 舊落點：僅在 output_router 不可用時作保險退回，不再作為預設落點
+_LEGACY_OUTPUT_DIR = os.path.expanduser("~/.mok/agent/影片女/design/comics")
+
+
+def _output_dir(user_id=None, agent_name=None):
+    """本次產物落點（唯一權威：core/output_router 三層落點）。
+
+    member -> ~/.mok/user/<帳號>/jobs/comics/        會員私人產物，不落 agent 房間
+    anon   -> ~/.mok/_tmp/anon/<sid>/jobs/comics/
+    admin  -> ~/.mok/agent/<agent>/jobs/<今日>/comics/   原行為不變
+    分類失敗 -> 退回舊路徑（保險）
+    """
+    if not user_id:
+        # CLI／cron 無身分：維持舊行為，不落匿名沙盒（沙盒會被定期清理）
+        return _LEGACY_OUTPUT_DIR
+    try:
+        import sys as _sys
+        _core = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "core")
+        if _core not in _sys.path:
+            _sys.path.insert(0, _core)
+        import output_router as _or
+        _ag = agent_name or os.environ.get("MOK_AGENT_NAME") or ""
+        _role = _or.classify_role(user_id)
+        _base = _or.resolve_output_dir(_role, _ag, user_id=user_id)
+        if _role == "admin":
+            return os.path.join(_base, "comics")
+        return os.path.join(_base, "jobs", "comics")
+    except Exception:
+        logger.warning("[comic] output_router 不可用，退回舊落點：%s", _LEGACY_OUTPUT_DIR, exc_info=True)
+        return _LEGACY_OUTPUT_DIR
 
 STYLE_EN_MAP = {
     "日系Q版": "Japanese anime style, beautiful detailed illustration, vibrant",
@@ -598,13 +630,14 @@ async def handle_comic(args, user_id: str = None, agent_config: Optional[Dict] =
         else:
             W = H = 720
         trans_dur = 0.5
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        out_dir = _output_dir(user_id, _agent_name)
+        os.makedirs(out_dir, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        work_dir = os.path.join(OUTPUT_DIR, f"_work_{ts}")
+        work_dir = os.path.join(out_dir, f"_work_{ts}")
         os.makedirs(work_dir, exist_ok=True)
         safe_title = re.sub(r'[\\/:*?"<>|]', "_", subject)[:30]
-        out_path = os.path.join(OUTPUT_DIR, f"{safe_title}_{ts}.mp4")
-        script_json_path = os.path.join(OUTPUT_DIR, f"{safe_title}_{ts}_script.json")
+        out_path = os.path.join(out_dir, f"{safe_title}_{ts}.mp4")
+        script_json_path = os.path.join(out_dir, f"{safe_title}_{ts}_script.json")
 
         # 1. LLM 寫短劇分鏡劇本
         script = _gen_drama_script(cfg, subject, style, panels, agent_name=_agent_name, user_id=user_id)
@@ -814,10 +847,11 @@ async def _handle_comic_static(p, subject, style, backend, stop_at, agent_config
     if stop_at == "image":
         return json.dumps({"success": True, "stage": "image", "backend": used_backend,
                            "panels": len(panel_imgs)}, ensure_ascii=False)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    out_dir = _output_dir(user_id, agent_name)
+    os.makedirs(out_dir, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     safe_title = re.sub(r'[\\/:*?"<>|]', "_", script.get("title", subject))[:30]
-    out_path = os.path.join(OUTPUT_DIR, f"{safe_title}_{ts}.png")
+    out_path = os.path.join(out_dir, f"{safe_title}_{ts}.png")
     _stitch_static(panel_imgs, script, out_path)
     return json.dumps({"success": True, "stage": "video", "title": script.get("title", ""),
                        "backend": used_backend, "image_path": out_path}, ensure_ascii=False)

@@ -855,6 +855,63 @@ def _resolve_llm_cfg(agent_config):
     return cfg, "fallback:" + _name
 
 
+# ------------------------------------------------------------------------------------ #
+# 函數: _owner_display
+# 用途: 決定「對話者」在記憶文字中的稱呼（三層回退）
+#       1) member.db users.display_name（會員自填暱稱）
+#       2) users.username（帳號名）
+#       3) agent_config["MOK_ADMIN_NAME"]（查不到會員者沿用，如 Telegram 數字 chat_id）
+# 設計:
+#   - 只用於文字替換／顯示稱呼；不得用於 collection 命名（_col 只看 agent_name）。
+#   - 訪客 id（web_guest_* / guest:*）不查 DB，直接回退。
+#   - 任何例外一律回退，絕不影響記憶寫入。
+#   - 60 秒 TTL 快取（上限 500 筆），避免多 agent 並行時重複開 sqlite。
+# ------------------------------------------------------------------------------------ #
+_OWNER_DISPLAY_CACHE = {}
+
+def _owner_display(user_key, agent_config=None):
+    fallback = (agent_config or {}).get("MOK_ADMIN_NAME", "用戶") or "用戶"
+    u = str(user_key or "").strip()
+    if not u or u.startswith("web_guest_") or u.startswith("guest:"):
+        return fallback
+    now = time.time()
+    hit = _OWNER_DISPLAY_CACHE.get(u)
+    if hit and (now - hit[1]) < 60:
+        return hit[0]
+    name = None
+    try:
+        db = None
+        try:
+            from owner_auth import member_db_path as _mdbp
+            db = _mdbp()
+        except Exception:
+            db = None
+        if not db:
+            import glob as _glob
+            _cands = _glob.glob(os.path.expanduser("~/.mok/frontends/mok_web/會員系統_*/member.db"))
+            if _cands:
+                _cands.sort(key=os.path.getmtime, reverse=True)
+                db = _cands[0]
+        if db and os.path.exists(db):
+            con = sqlite3.connect(db, timeout=5)
+            con.row_factory = sqlite3.Row
+            try:
+                row = con.execute("SELECT username, display_name FROM users WHERE username=?", (u,)).fetchone()
+            finally:
+                con.close()
+            if row is not None:
+                disp = (row["display_name"] or "").strip()
+                uname = (row["username"] or "").strip()
+                name = disp or uname or None
+    except Exception:
+        name = None
+    out = name or fallback
+    if len(_OWNER_DISPLAY_CACHE) > 500:
+        _OWNER_DISPLAY_CACHE.clear()
+    _OWNER_DISPLAY_CACHE[u] = (out, now)
+    return out
+
+
 async def auto_extract_facts(user_key, user_msg, assistant_reply, agent_config=None):
     """用小模型抽取 1~3 條事實，衝突消解後寫入 user_memory。"""
     if agent_config is None:
@@ -866,7 +923,7 @@ async def auto_extract_facts(user_key, user_msg, assistant_reply, agent_config=N
     if not _mem_bool(agent_config, "MOK_MEM_AUTO_EXTRACT", True):
         return "disabled"
     agent_name = agent_config.get("MOK_AGENT_NAME", "助手")
-    owner = agent_config.get("MOK_ADMIN_NAME", "用戶")
+    owner = _owner_display(user_key, agent_config)   # 2026-11-05：display_name → username → MOK_ADMIN_NAME
     _rc, _llm_note = _resolve_llm_cfg(agent_config)
     if _rc is None:
         return "no_token"
@@ -1680,8 +1737,11 @@ async def handle_memory(args, chat_id: str = None, agent_config: Optional[Dict] 
                 return "用法: /memory remember 內容\n  例：/memory remember 我喜歡喝咖啡\n\n"
             normalized = content
             normalized = re.sub(r'^(?:記住)\s*', '', normalized)
-            normalized = re.sub(r'我', MOK_ADMIN_NAME, normalized)
-            normalized = re.sub(r'你|妳|您', agent_name, normalized)
+            _owner_disp = _owner_display(chat_id, agent_config)   # 2026-11-05：稱呼改用 display_name
+            # 複數代詞整詞保留（我們／我哋／我地；你們／妳們／您們／你哋），只換單數，
+            # 否則「我們」會被換成「主人們」。
+            normalized = re.sub(r'我(?![們哋地])', _owner_disp, normalized)
+            normalized = re.sub(r'(?:你|妳|您)(?![們哋地])', agent_name, normalized)
             dedup = _mem_f(agent_config, "MOK_MEM_DEDUP_SIM", 0.85)
             r = smart_remember(col, chat_id, normalized, source="manual",
                                dedup_sim=dedup, agent_config=agent_config)

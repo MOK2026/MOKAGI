@@ -57,6 +57,84 @@ except ImportError:
     HAS_NUMPY = False
 
 
+# ---------- 輸出字集：簡 ↔ 繁 ----------
+# [indexPage|STT 對中文（含粵語）多輸出簡體，平台以繁體為主，故把「字集」做成設定而非寫死|新增 _zh_mode/_convert_zh，於 handle_stt 統一轉換（失敗回原文）|20261118_1547(HK)]
+# 設定：agent 設定檔 STT_ZH，或環境變數 MOK_STT_ZH。
+#   traditional（預設，s2hk）｜traditional_std(s2t)｜simplified(t2s)｜off(不轉)
+try:
+    from opencc import OpenCC as _OpenCC
+    HAS_OPENCC = True
+except ImportError:
+    HAS_OPENCC = False
+
+_ZH_ALIASES = {
+    "traditional": "s2hk", "hk": "s2hk", "s2hk": "s2hk", "繁": "s2hk", "繁體": "s2hk",
+    "traditional_std": "s2t", "s2t": "s2t",
+    "simplified": "t2s", "cn": "t2s", "t2s": "t2s", "简": "t2s", "簡": "t2s",
+}
+_ZH_OFF = {"off", "none", "raw", "原樣", "不轉"}
+_zh_cc = {}
+_zh_lock = threading.Lock()
+
+
+def _zh_mode(agent_config=None):
+    """回 opencc 設定名（s2hk／s2t／t2s），或 None＝不轉換。"""
+    raw = ""
+    if agent_config:
+        raw = str(agent_config.get("STT_ZH", "") or "").strip().lower()
+    if not raw:
+        raw = str(os.environ.get("MOK_STT_ZH", "") or "").strip().lower()
+    if raw in _ZH_OFF:
+        return None
+    return _ZH_ALIASES.get(raw or "traditional", "s2hk")
+
+
+def _convert_zh(text, mode):
+    """簡繁轉換；空字串／無 opencc／轉換出錯 → 一律回原文（絕不拖垮轉寫）。"""
+    if not text or not mode or not HAS_OPENCC:
+        return text
+    try:
+        with _zh_lock:
+            cc = _zh_cc.get(mode)
+            if cc is None:
+                cc = _OpenCC(mode)
+                _zh_cc[mode] = cc
+        return cc.convert(text)
+    except Exception as e:
+        logger.warning(f"[STT] 簡繁轉換失敗（保留原文，mode={mode}）: {e}")
+        return text
+
+
+# ---------- 計量（2026-10-25 token女）----------
+def _record_stt_usage(wav_path, result=None):
+    """回報本段錄音的「音頻秒」給 billing；定價與扣款不在這裡決定（見 core/價目表.json）。
+
+    任何失敗一律吞掉回 0：計量絕不可拖垮轉寫。billable=false 時 billing 回 0 點。
+    """
+    try:
+        dur = 0.0
+        try:
+            import wave
+            with wave.open(wav_path, "rb") as f:
+                dur = float(f.getnframes()) / float(f.getframerate() or 1)
+        except Exception:
+            if HAS_LIBROSA:
+                dur = float(librosa.get_duration(path=wav_path))
+        if dur <= 0:
+            return 0.0
+        try:
+            from billing import record as _rec
+        except Exception:
+            _core = os.path.join(os.path.expanduser("~"), ".mok", "core")
+            if _core not in sys.path:
+                sys.path.insert(0, _core)
+            from billing import record as _rec
+        return _rec("stt_audio_sec", round(dur, 3),
+                    meta={"engine": (result or {}).get("model", "")})
+    except Exception:
+        return 0.0
+
+
 def _has_ffmpeg():
     try:
         subprocess.run(["ffmpeg", "-version"], capture_output=True, timeout=5)
@@ -65,6 +143,47 @@ def _has_ffmpeg():
         return False
 
 HAS_FFMPEG = _has_ffmpeg()
+
+# ---------- 靜音偵測（2026-11-09 凜）----------
+# 目的：檔案存在、轉換成功，但整段無聲時明確回報「幾乎無聲」，
+#       避免上層把「空白轉寫」誤診成「權限不足／檔案遺失」。
+# 只加分支，不改任何既有轉錄流程；量測失敗一律回 None，絕不影響轉寫。
+STT_SILENT_PEAK_DBFS = -40.0   # 峰值低於此＝無聲（正常語音峰值約 -20～-1 dBFS）
+STT_SILENT_RMS_DBFS = -50.0    # 平均能量低於此＝無聲
+STT_QUIET_PEAK_DBFS = -20.0    # 峰值低於此＝偏細聲（照樣轉寫，只加提示）
+
+
+def _db(v):
+    """振幅 → dBFS；0 回 -120 當下限。"""
+    try:
+        return round(20.0 * float(np.log10(float(v))), 1) if v and float(v) > 0 else -120.0
+    except Exception:
+        return -120.0
+
+
+def _measure_level(wav_path):
+    """量測 16k mono WAV 的音量，回 dict；任何失敗回 None（絕不影響轉寫）。"""
+    if not HAS_NUMPY or not HAS_LIBROSA:
+        return None
+    try:
+        y, sr = librosa.load(wav_path, sr=16000, mono=True)
+        if y is None or len(y) == 0:
+            return {"duration": 0.0, "rms_dbfs": -120.0, "peak_dbfs": -120.0,
+                    "silent": True, "quiet": True, "clipped": False}
+        peak = float(np.max(np.abs(y)))
+        rms = float(np.sqrt(np.mean(np.square(y))))
+        peak_db, rms_db = _db(peak), _db(rms)
+        return {
+            "duration": round(len(y) / float(sr or 16000), 2),
+            "rms_dbfs": rms_db,
+            "peak_dbfs": peak_db,
+            "silent": bool(peak_db < STT_SILENT_PEAK_DBFS or rms_db < STT_SILENT_RMS_DBFS),
+            "quiet": bool(peak_db < STT_QUIET_PEAK_DBFS),
+            "clipped": bool(peak >= 0.999),
+        }
+    except Exception as e:
+        logger.warning(f"[STT] 音量量測失敗（不影響轉寫）: {e}")
+        return None
 
 # qqq whisper_models 轉為用 .agent內選
 WHISPER_MODEL_DIR = os.path.expanduser("~/.mok/whisper_models")
@@ -83,22 +202,10 @@ PLUGIN_INFO = {
     "tool_schema": {
         "name": "stt",
         "description": (
-            "語音識別工具（Speech-to-Text）：將音頻檔案轉換為文字。\n"
-            "支援多種音頻格式（OGG、MP3、WAV、FLAC、M4A 等），使用 librosa 或 ffmpeg 自動轉換。\n"
-            "使用 OpenAI Whisper 本地模型進行轉寫。\n\n"
-            "【功能】給定音頻檔案路徑或 URL，返回轉寫後的文字內容。\n\n"
-            "【返回格式】\n"
-            "- 成功時返回 JSON：{\"success\": true, \"text\": \"轉寫文字\", \"language\": \"偵測語言\", \"model\": \"使用的模型\"}\n"
-            "- 失敗時返回 JSON：{\"success\": false, \"error\": \"錯誤訊息\"}\n\n"
-            "【支援格式】ogg, mp3, wav, flac, m4a, aac, wma, opus, webm\n\n"
-            "【參數】\n"
-            "- file_path：本地音頻檔案路徑\n"
-            "- url：音頻檔案 URL（會自動下載）\n"
-            "- model：Whisper 模型大小（tiny/base/small/medium/large，預設 tiny）\n"
-            "- language：指定語言代碼（如 zh, en, ja），留空則自動偵測\n\n"
-            "【注意】\n"
-            "- 首次使用會自動下載 Whisper 模型（tiny ~72MB）\n"
-            "- 優先使用 librosa 處理音頻（無需 ffmpeg），ffmpeg 作為備用\n"
+            "語音轉文字（Speech-to-Text）：把音頻檔轉成文字。支援 ogg／mp3／wav／flac／m4a／aac／wma／opus／webm，用 Whisper 本地模型。\n\n"
+            "參數見 schema：file_path 與 url 二選一（url 會自動下載）。\n"
+            "model 越大越準越慢（tiny 最快、large 最準）；重要內容先用 small 快轉，見亂碼再升 medium／large。\n"
+            "language 留空自動偵測；指定 zh 可減少中文誤判。"
         ),
         "parameters": {
             "type": "object",
@@ -463,6 +570,33 @@ def handle_stt(args, chat_id="web", agent_config=None):
         if is_temp:
             tmp_files.append(wav_path)
 
+        # ---------- 靜音偵測（2026-11-09 凜）----------
+        # 有檔、能轉換、但整段無聲 → 直接回報，省一次模型推理，並明確排除「權限」誤診。
+        _lvl = _measure_level(wav_path)
+        if _lvl and _lvl.get("silent"):
+            _record_stt_usage(wav_path, None)
+            return json.dumps({
+                "success": True,
+                "text": "",
+                "silent": True,
+                "level": _lvl,
+                "language": language or "auto",
+                "model": "silence-detect",
+                "segments": 0,
+                "warning": (
+                    "這段錄音幾乎無聲：峰值 %.1f dBFS、平均 %.1f dBFS、長度 %.2f 秒"
+                    "（正常語音峰值約 -20～-1 dBFS）。檔案本身存在且可讀，"
+                    "問題在錄音當下的輸入音量。" % (
+                        _lvl.get("peak_dbfs", -120), _lvl.get("rms_dbfs", -120),
+                        _lvl.get("duration", 0))
+                ),
+                "hint": (
+                    "請勿回答「權限不足／檔案遺失／無法讀取」。請直接告知："
+                    "這段錄音幾乎無聲，請檢查麥克風是否選對、瀏覽器是否已允許麥克風、"
+                    "系統輸入音量與靜音鍵，然後重新錄一次。"
+                ),
+            }, ensure_ascii=False)
+
         # 轉寫：SenseVoice（粵語/中文優先）→ whisper → OpenAI API
         result = None
         engine = ""
@@ -482,13 +616,33 @@ def handle_stt(args, chat_id="web", agent_config=None):
         if result is None:
             return json.dumps({"success": False, "error": "語音轉寫失敗，請檢查檔案與模型。"}, ensure_ascii=False)
 
-        return json.dumps({
+        # 字集統一（預設繁體）：只改回傳文字，不改引擎與計費；失敗保留原文
+        # [indexPage|模型預設簡體，干擾主人閱讀與日後成品文案|轉寫後統一轉繁（可設定）|20261118_1547(HK)]
+        _mode = _zh_mode(agent_config)
+        if _mode and (result.get("text") or "").strip():
+            result["text"] = _convert_zh(result["text"], _mode)
+
+        # 計量：按音頻秒記帳（成敗由價目表 billable 決定，此處恆不拋錯）
+        _record_stt_usage(wav_path, result)
+
+        _out = {
             "success": True,
             "text": result["text"],
             "language": result["language"],
             "model": result["model"],
             "segments": result.get("segments", 1)
-        }, ensure_ascii=False)
+        }
+        if _lvl:
+            _out["level"] = _lvl
+            if not (result.get("text") or "").strip():
+                # 有聲但轉不出字（例如純噪音／氣音）：同樣要講清楚，不要含糊成「權限」
+                _out["warning"] = (
+                    "已收到音頻（峰值 %.1f dBFS）但未能辨識出文字，可能是噪音、"
+                    "距離麥克風太遠或語言不符。" % _lvl.get("peak_dbfs", -120)
+                )
+            elif _lvl.get("quiet"):
+                _out["notice"] = "音量偏細（峰值 %.1f dBFS），下次可更靠近麥克風。" % _lvl.get("peak_dbfs", -120)
+        return json.dumps(_out, ensure_ascii=False)
 
     except Exception as e:
         logger.error(f"[STT] 錯誤: {e}")

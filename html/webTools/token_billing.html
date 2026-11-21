@@ -3,6 +3,10 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- mokagi:visibility / 頻道清單 meta（2026-10-24｜mokagi說明）：令掃描器視為 explicit，排在 html 桶最前 -->
+    <meta name="mokagi:visibility" content="member">
+    <meta name="mokagi:title" content="MOKAGI 用量帳單">
+    <meta name="mokagi:icon" content="🧾">
     <title>MOKAGI 用量帳單</title>
     <style>
         :root {
@@ -458,6 +462,110 @@
             .tab-nav { gap: 2px; }
             .tab-btn { padding: 8px 14px; font-size: 0.8rem; }
         }
+
+        /* ===== 正式帳單版面（2026-10-29｜會計女）===== */
+        .bill-wrap { margin-bottom: 18px; }
+        .bp-paper {
+            background: #ffffff; color: #1b1b1b; border-radius: 10px;
+            padding: 26px 28px 20px; box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+            font-family: -apple-system, 'Segoe UI', 'Noto Sans TC', sans-serif;
+        }
+        .bp-head { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap;
+            border-bottom: 3px solid #111; padding-bottom: 13px; }
+        .bp-brand { font-size: 0.78rem; line-height: 1.7; color: #555; }
+        .bp-brand .nm { font-size: 1.45rem; font-weight: 800; letter-spacing: 0.1em; color: #111; }
+        .bp-brand .tag { font-size: 0.68rem; letter-spacing: 0.16em; color: #999; margin-bottom: 4px; }
+        .bp-doc { text-align: right; min-width: 250px; }
+        .bp-doc .t { font-size: 1.5rem; font-weight: 800; letter-spacing: 0.08em; color: #111; line-height: 1.2; }
+        .bp-doc .s { font-size: 0.63rem; letter-spacing: 0.24em; color: #999; margin: 2px 0 8px; }
+        .bp-meta { font-size: 0.75rem; color: #333; border-collapse: collapse; margin-left: auto; }
+        .bp-meta td { padding: 2px 0; }
+        .bp-meta td:first-child { color: #888; padding-right: 12px; white-space: nowrap; }
+        .bp-meta td:last-child { font-weight: 700; font-variant-numeric: tabular-nums; }
+        .bp-parties { display: flex; gap: 14px; flex-wrap: wrap; margin: 14px 0 4px; }
+        .bp-box { flex: 1 1 210px; border: 1px solid #e2e2e2; border-radius: 6px; padding: 9px 11px;
+            font-size: 0.76rem; line-height: 1.65; color: #333; }
+        .bp-box .h { font-size: 0.62rem; letter-spacing: 0.16em; color: #aaa; margin-bottom: 3px; }
+        .bp-box b { color: #111; }
+        .bp-table { width: 100%; border-collapse: collapse; font-size: 0.76rem; margin-top: 12px; }
+        .bp-table th { background: #f3f5f7; color: #444; font-weight: 700; text-align: right;
+            padding: 7px 6px; border-bottom: 1px solid #cfcfcf; white-space: nowrap; }
+        .bp-table th:first-child, .bp-table td:first-child { text-align: left; }
+        .bp-table td { padding: 6px; text-align: right; border-bottom: 1px solid #eee; color: #222;
+            font-variant-numeric: tabular-nums; }
+        .bp-table tr.cur td { background: #fffbe9; font-weight: 700; color: #111; }
+        .bp-table tr.cur td:first-child:after { content: ' ←本單'; font-size: 0.62rem; color: #b58b00; font-weight: 400; }
+        .bp-sum { display: flex; justify-content: flex-end; margin-top: 10px; }
+        .bp-sum table { font-size: 0.78rem; border-collapse: collapse; min-width: 300px; }
+        .bp-sum td { padding: 4px 8px; text-align: right; color: #333; font-variant-numeric: tabular-nums; }
+        .bp-sum td:first-child { text-align: left; color: #888; }
+        .bp-sum tr.grand td { border-top: 3px solid #111; font-weight: 800; font-size: 1rem; color: #111; padding-top: 8px; }
+        .bp-sum tr.due td { color: #b3261e; font-weight: 800; }
+        .bp-sum tr.due td:first-child { color: #b3261e; }
+        .bp-pay { margin-top: 14px; border: 1px dashed #c4c4c4; border-radius: 6px; padding: 9px 12px;
+            font-size: 0.74rem; color: #333; line-height: 1.75; }
+        .bp-pay b { color: #111; }
+        .bp-pay a { color: #0b6b5e; font-weight: 700; }
+        .bp-terms { margin-top: 12px; font-size: 0.66rem; color: #888; line-height: 1.75;
+            border-top: 1px solid #eee; padding-top: 8px; }
+        .bp-sign { display: flex; gap: 26px; margin-top: 20px; font-size: 0.7rem; color: #777; }
+        .bp-sign div { flex: 1; border-top: 1px solid #bbb; padding-top: 5px; }
+        .bp-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+        .bp-btn { background: rgba(255,255,255,0.09); color: var(--text); border: 1px solid var(--border);
+            border-radius: 8px; padding: 7px 14px; font-size: 0.78rem; cursor: pointer; font-weight: 700; }
+        .bp-btn:hover { background: rgba(78,201,176,0.18); border-color: var(--accent); color: #fff; }
+        .bp-note { font-size: 0.68rem; color: var(--text3); margin-top: 7px; line-height: 1.6; }
+        /* freshness bar 2026-10-29 */
+        .bp-fresh { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            flex-wrap: wrap; background: rgba(78,201,176,0.08); border: 1px solid rgba(78,201,176,0.30);
+            border-radius: 8px; padding: 8px 12px; margin-bottom: 10px; font-size: 0.76rem;
+            color: var(--text2); line-height: 1.55; }
+        .bp-fresh .lb { font-weight: 700; color: var(--text); }
+        .bp-fresh .tm { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--text); }
+        .bp-fresh .age-ok { color: #4ec9b0; font-weight: 700; }
+        .bp-fresh .age-warn { color: #e0a94e; font-weight: 700; }
+        .bp-fresh .age-old { color: #ef7a63; font-weight: 700; }
+        .bp-fresh .hint { display: block; font-size: 0.68rem; color: var(--text3); margin-top: 2px; }
+        .bp-fresh .right { display: flex; align-items: center; gap: 8px; }
+        @media (max-width: 560px) {
+            .bp-fresh { font-size: 0.72rem; }
+            .bp-fresh .right { width: 100%; justify-content: flex-start; }
+        }
+        @media (max-width: 560px) {
+            .bp-paper { padding: 16px 13px 14px; }
+            .bp-head { gap: 10px; }
+            .bp-doc { text-align: left; min-width: 0; width: 100%; }
+            .bp-meta { margin-left: 0; width: 100%; }
+            .bp-table { table-layout: fixed; font-size: 0.6rem; }
+            .bp-table th { white-space: normal; padding: 5px 3px; font-size: 0.58rem; line-height: 1.35; }
+            .bp-table td { padding: 5px 3px; word-break: break-all; }
+            .bp-table th:nth-child(1), .bp-table td:nth-child(1) { width: 21%; }
+            .bp-table th:nth-child(2), .bp-table td:nth-child(2) { width: 23%; }
+            .bp-table th:nth-child(3), .bp-table td:nth-child(3) { width: 17%; }
+            .bp-table th:nth-child(4), .bp-table td:nth-child(4) { width: 21%; }
+            .bp-table th:nth-child(5), .bp-table td:nth-child(5) { width: 18%; }
+            .bp-table tr.cur td:first-child:after { content: ''; }
+            .bp-sum { display: block; }
+            .bp-sum table { min-width: 0; width: 100%; table-layout: fixed; }
+            .bp-sum td { padding: 4px 3px; font-size: 0.72rem; white-space: normal; word-break: break-word; }
+            .bp-sign { flex-direction: column; gap: 14px; }
+            .bp-parties { gap: 8px; }
+            .bp-box { flex-basis: 100%; }
+            .hero-card table { table-layout: fixed; font-size: 0.66rem; word-break: break-all; }
+        }
+        @media print {
+            @page { size: A4; margin: 12mm; }
+            body { background: #fff !important; }
+            .header, .footer, .bill-actions-extra { display: none !important; }
+            .main { padding: 0 !important; max-width: none !important; }
+            .main > *:not(.bill-wrap) { display: none !important; }
+            .billwrap-x { display: none !important; }
+            .bill-wrap { margin: 0 !important; width: 100% !important; zoom: 0.95; }
+            .bp-paper { box-shadow: none !important; border-radius: 0 !important; padding: 0 !important; }
+            .bp-actions, .bp-note, .bp-fresh { display: none !important; }
+            .bp-table th { background: #eee !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+            .bp-table tr.cur td { background: #f7f2dc !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+        }
     </style>
 <script>window.MOKAGI_PRICE = {{ MOKAGI_PRICE | tojson }};</script>
 <script src="{{ asset_url('mok_price.js') }}"></script>
@@ -481,7 +589,7 @@
 </div>
 
 <div class="footer">
-    <span id="footerPrice">MOKAGI · 收費標準載入中 · 數據每 5 分鐘更新</span>
+    <span id="footerPrice">MOKAGI · 收費標準載入中 · 數據為月結快照</span>
 </div>
 
 <script>
@@ -493,7 +601,7 @@
             const p = window.MokAgiPrice ? await MokAgiPrice.ready() : window.MOKAGI_PRICE;
             const rateText = (p && p.display) ? p.display.per_million : ((p && p.currency) ? p.currency + '$' + p.price_per_million + ' / 百萬 token' : 'HK$68 / 百萬 token');
             const fp = document.getElementById('footerPrice');
-            if (fp) fp.textContent = 'MOKAGI · ' + rateText + ' · 數據每 5 分鐘更新';
+            if (fp) fp.textContent = 'MOKAGI · ' + rateText + ' · 數據為月結快照，可手動重新載入';
             const hr = document.getElementById('heroRate');
             if (hr) hr.textContent = rateText;
         } catch(e) {}
@@ -525,12 +633,231 @@
             1
         );
 
+        // ══ 語音帳（2026-10-26｜token女）：1 點 ≡ 1 token；來源 billing_shadow.jsonl（llm_* 已排除）══
+        const audio = data.audio || {};
+        const audioCredits = Number(audio.credits) || 0;
+        const grandCredits = totalTokens + audioCredits;
+        const grandCost = grandCredits * MokAgi_Token_Price_HK;
+        const fmtPts = (v) => (Number(v) || 0).toLocaleString(undefined, { maximumFractionDigits: 4 });
+        const aRes = audio.by_resource || {};
+        const aAgents = audio.by_agent || {};
+        const sttCredits = Number(aRes.stt_audio_sec) || 0;
+        const ttsCredits = Number(aRes.tts_char) || 0;
+        const sttSec = Object.values(aAgents).reduce((s2, x) => s2 + (Number(x.stt_sec) || 0), 0);
+        const ttsChar = Object.values(aAgents).reduce((s2, x) => s2 + (Number(x.tts_char) || 0), 0);
+        const pctOf = (v) => grandCredits > 0 ? (v / grandCredits * 100).toFixed(1) + "%" : "-";
+        // ══ 正式帳單（2026-10-29｜會計女）：本期用量／逐月用量／應繳與欠款／可列印 A4 ══
+        const _billPot = (u) => { let h = 5381; const s = 'mokagi-billing-v1|' + u;
+            for (let i = 0; i < s.length; i++) h = (h * 33 + s.charCodeAt(i)) % 4294967296;
+            return 'b' + ('00000000' + h.toString(16)).slice(-8); };
+        const _HKD2 = (v) => 'HK$' + (Number(v) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const _N0 = (v) => (Number(v) || 0).toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+        // manual refresh 2026-10-29
+        window.__billBust = new URLSearchParams(location.search).get('fresh') || '';
+        window.__billRefresh = function () {
+            try {
+                const u = new URL(location.href);
+                u.searchParams.set('fresh', String(Date.now()));
+                location.replace(u.toString());
+            } catch (e) { location.reload(); }
+        };
+
+        async function _renderBill(unit) {
+            let hd = {};
+            try { const hr = await fetch('/api/member/header', { credentials: 'same-origin' }); if (hr.ok) hd = await hr.json(); } catch (e) {}
+            const uname = (hd && hd.username) || '';
+            let doc = null;
+            if (uname) {
+                // 2026-10-29（會計女）：改走專屬 API，只回傳「本人」那份快照（未登入 401／他人 403）
+                const _bq = window.__billBust ? ('?v=' + encodeURIComponent(window.__billBust)) : '';
+                const _bopt = window.__billBust ? { cache: 'no-store', credentials: 'same-origin' } : { credentials: 'same-origin' };
+                try { const r = await fetch('/api/billing/snapshot' + _bq, _bopt); if (r.ok) doc = await r.json(); } catch (e) {}
+                // 2026-10-29 06:52（會計女）：舊 /static/billing 後備【已移除】。
+                //   主人 06:44 重啟後實測（06:50）：本人 200／他人 403／未登入 404（白名單閘先擋）／舊通道 404。
+                //   舊路徑已被 mok_web.handle_static 封閉，留著也必然 404，故不再保留死碼。
+            }
+            const months = (doc && doc.months) || [];
+            const cur = months.length ? months[months.length - 1] : null;
+            const billMonth = (cur && cur.month) || (hd && hd.month) || '';
+            const span2 = billMonth.split('-');
+            const yy = Number(span2[0]) || 0, mm = Number(span2[1]) || 0;
+            const lastDay = (yy && mm) ? String(new Date(yy, mm, 0).getDate()).padStart(2, '0') : '';
+            const period = billMonth ? (billMonth + '-01 ~ ' + billMonth + '-' + lastDay) : '-';
+            const now = new Date();
+            const pad2 = (n) => String(n).padStart(2, '0');
+            const today = now.getFullYear() + '-' + pad2(now.getMonth() + 1) + '-' + pad2(now.getDate());
+            const dueD = new Date(now.getTime() + 14 * 86400000);
+            const dueDate = dueD.getFullYear() + '-' + pad2(dueD.getMonth() + 1) + '-' + pad2(dueD.getDate());
+            const billNo = billMonth ? ('BILL-' + billMonth.replace('-', '') + '-' + _billPot(uname || 'guest').slice(1, 7).toUpperCase()) : 'BILL----';
+
+            const usedPts = cur ? Number(cur.points) : (Number(hd.used) || 0);
+            const dueAmt = cur ? Number(cur.hkd) : usedPts * unit;
+            const pmts = ((doc && doc.payments) || []).filter((p) => String(p.paid_at || '').slice(0, 7) === billMonth);
+            const paidAmt = pmts.reduce((s, x) => s + (Number(x.hkd) || 0), 0);
+            const balDue = Math.max(0, dueAmt - paidAmt);
+            const acct = (doc && doc.account) || {};
+            const arrears = Number(acct.arrears_hkd) || ((Number(hd.remaining) < 0) ? -Number(hd.remaining) * unit : 0);
+            const paidHkd = Number(acct.paid_hkd) || 0;
+            const freeBal = Number(acct.free_balance) || 0;
+            const planTxt = (hd && hd.plan_label) ? hd.plan_label : ((doc && doc.plan) || '-');
+
+            let rowsHtml = '';
+            if (months.length) {
+                rowsHtml = months.slice().reverse().map((m) => '<tr' + (m.month === billMonth ? ' class="cur"' : '') + '>' +
+                    '<td>' + m.month + '</td>' +
+                    '<td>' + _N0(m.llm_tokens) + '</td>' +
+                    '<td>' + _N0(m.audio_points) + '</td>' +
+                    '<td>' + _N0(m.points) + '</td>' +
+                    '<td>' + _HKD2(m.hkd) + '</td></tr>').join('');
+            } else {
+                rowsHtml = '<tr class="cur"><td>' + (billMonth || '-') + '</td><td>' + _N0(hd.used) + '</td><td>-</td><td>' +
+                    _N0(hd.used) + '</td><td>' + _HKD2(dueAmt) + '</td></tr>';
+            }
+            const pmtHtml = pmts.length ? pmts.map((p) => '<tr><td>' + p.paid_at + '</td><td>' + (p.order_no || '-') +
+                '</td><td>' + (p.channel || '-') + '</td><td>' + _HKD2(p.hkd) + '</td></tr>').join('') : '';
+
+            // freshness block 2026-10-29
+            const _gen = (doc && doc.generated_at) ? String(doc.generated_at) : '';
+            const _genMs = (function (v) {
+                const m = v.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+                if (!m) return null;
+                return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+            })(_gen);
+            const _hkt = (function (ms) {
+                const d = new Date(ms + 8 * 3600000);
+                const _p2 = (n) => String(n).padStart(2, '0');
+                return d.getUTCFullYear() + '-' + _p2(d.getUTCMonth() + 1) + '-' + _p2(d.getUTCDate()) + ' ' + _p2(d.getUTCHours()) + ':' + _p2(d.getUTCMinutes());
+            });
+            let freshHtml = '';
+            if (_genMs !== null) {
+                const _ageMin = Math.max(0, Math.round((Date.now() - _genMs) / 60000));
+                const _ageTxt = _ageMin < 60
+                    ? (_ageMin + ' 分鐘前')
+                    : (_ageMin < 1440
+                        ? (Math.floor(_ageMin / 60) + ' 小時 ' + (_ageMin % 60) + ' 分鐘前')
+                        : (Math.floor(_ageMin / 1440) + ' 日 ' + Math.floor((_ageMin % 1440) / 60) + ' 小時前'));
+                const _ageCls = _ageMin < 60 ? 'age-ok' : (_ageMin < 1440 ? 'age-warn' : 'age-old');
+                freshHtml = `<div class="bp-fresh">
+                  <div>
+                    <span class="lb">資料截至</span>
+                    <span class="tm">${_hkt(_genMs)}（香港時間）</span>
+                    <span style="color:var(--text3);">｜系統記錄 ${_gen} UTC</span>
+                    <span class="${_ageCls}">· ${_ageTxt}</span>
+                    <span class="hint">本頁顯示<b>已生成的月結快照</b>，不會自動更新。按「重新載入」只重新讀取最新快照，不改動任何帳務數值；如要重算快照，須由系統另行執行。</span>
+                  </div>
+                  <div class="right"><button class="bp-btn" type="button" onclick="window.__billRefresh&&window.__billRefresh()">🔄 重新載入</button></div>
+                </div>`;
+            } else {
+                freshHtml = `<div class="bp-fresh">
+                  <div>
+                    <span class="lb">資料截至</span> <span class="age-old">未生成月結快照</span>
+                    <span class="hint">目前顯示即時用量，沒有逐月快照；如需逐月明細，須由系統生成快照。</span>
+                  </div>
+                  <div class="right"><button class="bp-btn" type="button" onclick="window.__billRefresh&&window.__billRefresh()">🔄 重新載入</button></div>
+                </div>`;
+            }
+            return `
+            <div class="bill-wrap">
+              ${freshHtml}
+              <div class="bp-paper">
+                <div class="bp-head">
+                  <div class="bp-brand">
+                    <div class="nm">MOKAGI</div>
+                    <div class="tag">AI AGENT PLATFORM · USAGE BILLING</div>
+                    <div>https://mokagi.com</div>
+                    <div>Tel / WhatsApp：6407 1181</div>
+                    <div>Email：mokagi@mokagi.com</div>
+                  </div>
+                  <div class="bp-doc">
+                    <div class="t">用量帳單</div>
+                    <div class="s">STATEMENT OF ACCOUNT</div>
+                    <table class="bp-meta">
+                      <tr><td>帳單編號</td><td>${billNo}</td></tr>
+                      <tr><td>帳單期間</td><td>${period}</td></tr>
+                      <tr><td>開單日</td><td>${today}</td></tr>
+                      <tr><td>到期日</td><td>${dueDate}</td></tr>
+                      <tr><td>幣別</td><td>HKD 港幣</td></tr>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="bp-parties">
+                  <div class="bp-box">
+                    <div class="h">客戶 ACCOUNT</div>
+                    <div><b>${uname || '（訪客／未登入）'}</b></div>
+                    <div>方案：${planTxt}</div>
+                  </div>
+                  <div class="bp-box">
+                    <div class="h">計費基準 RATE</div>
+                    <div><b>HK$68.00 / 百萬 token</b></div>
+                    <div>1 點 ≡ 1 token（LLM 與語音同口徑）</div>
+                  </div>
+                  <div class="bp-box">
+                    <div class="h">帳戶結餘 BALANCE</div>
+                    <div>免費額度：<b>${_HKD2(freeBal * unit)}</b></div>
+                    <div>付費餘額：<b style="color:${paidHkd < 0 ? '#b3261e' : '#0b6b5e'}">${_HKD2(paidHkd)}</b></div>
+                  </div>
+                </div>
+
+                <table class="bp-table">
+                  <thead><tr>
+                    <th>計費月份</th><th>LLM tokens</th><th>語音點數</th><th>合計點數</th><th>金額 HKD</th>
+                  </tr></thead>
+                  <tbody>${rowsHtml}</tbody>
+                </table>
+
+                <div class="bp-sum">
+                  <table>
+                    <tr><td>本期用量小計</td><td>${_HKD2(dueAmt)}</td></tr>
+                    <tr><td>折扣</td><td>HK$0.00</td></tr>
+                    <tr><td>稅項（香港不適用 VAT／GST）</td><td>HK$0.00</td></tr>
+                    <tr class="grand"><td>本期應繳</td><td>${_HKD2(dueAmt)}</td></tr>
+                    <tr><td>本期已收</td><td>-${_HKD2(paidAmt)}</td></tr>
+                    <tr class="due"><td>本期應付金額</td><td>${_HKD2(balDue)}</td></tr>
+                  </table>
+                </div>
+                <div style="font-size:0.66rem;color:#8a8a8a;line-height:1.7;margin-top:6px;text-align:right;">
+                  口徑：本期應付金額 ＝ 本期用量金額 − 本期已收（${_HKD2(paidAmt)}）。截至開單日，帳戶結餘 <b style="color:${arrears > 0 ? '#b3261e' : '#0b6b5e'}">${_HKD2(paidHkd)}</b>（系統口徑，含往期結算及一次性配額）與本期應繳屬兩套口徑，<b>實際應付以「本期應付金額」為準</b>。
+                </div>
+
+                ${pmtHtml ? `<table class="bp-table" style="margin-top:14px;"><thead><tr><th>收款日</th><th>訂單編號</th><th>渠道</th><th>金額</th></tr></thead><tbody>${pmtHtml}</tbody></table>` : ''}
+
+                <div class="bp-pay">
+                  <b>付款指示：</b>請於 <a href="/recharge" target="_blank">充值頁</a> 選擇 FPS 轉數快／AlipayHK／USDC 等渠道，
+                  並在備註填上帳單編號 <b>${billNo}</b>，以便對帳銷帳。
+                </div>
+
+                <div class="bp-terms">
+                  1. 單價 HK$68／百萬 token，所有金額以港幣（HKD）計，四捨五入至 2 位小數。<br>
+                  2. 香港特別行政區不徵收增值稅／商品及服務稅，本帳單稅項為 HK$0.00。<br>
+                  3. 用量數據取自系統用量帳本之月結快照；快照不會自動更新（可按頁面「重新載入」讀取最新快照）；金額以開單日系統紀錄為準。<br>
+                  4. 付款期限為開單日起 14 日內，逾期請聯絡客服。<br>
+                  5. 本帳單由系統自動產生，毋須簽署亦具效力；如需正式收據，請於付款後在充值頁下載。
+                </div>
+
+                <div class="bp-sign">
+                  <div>MOKAGI（電子帳單，毋須簽章）</div>
+                  <div>客戶簽收 / 日期</div>
+                </div>
+              </div>
+              <div class="bp-actions">
+                <button class="bp-btn" onclick="window.print()">🖨 列印 / 存成 PDF（A4）</button>
+              </div>
+              <div class="bp-note">逐月明細由系統用量帳本產生${doc && doc.generated_at ? ('，快照時間 ' + doc.generated_at) : '（快照未生成，暫只顯示本期）'}。</div>
+            </div>`;
+        }
+
+        let billHtml = '';
+        try { billHtml = await _renderBill(MokAgi_Token_Price_HK); } catch (e) { console.warn('[bill]', e); billHtml = ''; }
+
         let html = '';
+        html += billHtml;
 
         // ── Hero Card ──
         html += `
         <div class="hero-card">
-            <div class="label">📊 累積總用量</div>
+            <div class="label">📊 累積總用量（全期・自開帳至今）</div><div style="flex-basis:100%;width:100%;box-sizing:border-box;margin:6px 0 0;padding:6px 8px;border-radius:6px;background:rgba(78,201,176,0.08);border:1px solid rgba(78,201,176,0.22);font-size:0.76rem;line-height:1.55;color:var(--text2);text-align:left;">口徑對帳：本卡為<b>全期累加</b>（含所有 Agent 及內部運算），<b>不是本月</b>；本月用量、本期應繳與帳戶欠款請對照上方「用量帳單」，兩者口徑不同屬正常。</div>
             <div class="hero-row">
                 <div class="hero-col big">
                     <div class="hero-tokens">${formatNum(totalTokens)}</div>
@@ -544,12 +871,80 @@
             </div>
         </div>`
 
+        // ── 全期總帳：LLM ＋ 語音（三行，口徑寫明）──
+        html += `
+        <div class="hero-card" style="border-color:rgba(78,201,176,0.55);">
+            <div class="label">🧾 全期總帳（LLM ＋ 語音）</div>
+            <table style="width:100%;margin-top:10px;border-collapse:collapse;font-size:0.92rem;">
+                <tr>
+                    <td style="padding:6px 2px 6px 0;color:var(--text2);">🧠 語言模型（token_usage）</td>
+                    <td style="text-align:right;padding:6px 4px;">${formatNum(totalTokens)} tokens</td>
+                    <td style="text-align:right;padding:6px 0;width:110px;">HK$${totalCost.toFixed(2)}</td>
+                    <td style="text-align:right;padding:6px 0;width:58px;color:var(--text3);font-size:0.8rem;">${pctOf(totalTokens)}</td>
+                </tr>
+                <tr>
+                    <td style="padding:6px 2px 6px 0;color:var(--text2);">🎤🔊 語音（STT ＋ TTS）</td>
+                    <td style="text-align:right;padding:6px 4px;">${fmtPts(audioCredits)} 點</td>
+                    <td style="text-align:right;padding:6px 0;">HK$${(audioCredits * MokAgi_Token_Price_HK).toFixed(2)}</td>
+                    <td style="text-align:right;padding:6px 0;color:var(--text3);font-size:0.8rem;">${pctOf(audioCredits)}</td>
+                </tr>
+                <tr style="border-top:1px solid var(--border);">
+                    <td style="padding:9px 2px 9px 0;color:var(--accent);font-weight:700;">合計</td>
+                    <td style="text-align:right;padding:9px 4px;color:var(--accent);font-weight:700;">${fmtPts(grandCredits)} 點</td>
+                    <td style="text-align:right;padding:9px 0;color:var(--accent);font-weight:700;">HK$${grandCost.toFixed(2)}</td>
+                    <td></td>
+                </tr>
+            </table>
+            <div style="margin-top:8px;font-size:0.75rem;line-height:1.55;color:var(--text3);border-top:1px dashed var(--border);padding-top:7px;">
+                口徑：<b>1 點 ≡ 1 token</b>、HK$68／百萬點。LLM 取自 <code>token_usage</code>；語音取自 <code>billing_shadow.jsonl</code>（其中 <code>llm_*</code> 已排除，<b>不重複計算</b>）。全期累加，非本月。
+            </div>
+        </div>`;
+
+        // ── 語音（STT／TTS）獨立區塊 ──
+        html += `
+        <div class="hero-card">
+            <div class="label">🎤🔊 語音用量明細（STT／TTS）</div>
+            <table style="width:100%;margin-top:10px;border-collapse:collapse;font-size:0.9rem;">
+                <tr style="color:var(--text3);font-size:0.8rem;">
+                    <td style="padding:4px 0;">項目</td>
+                    <td style="text-align:right;padding:4px 4px;">用量</td>
+                    <td style="text-align:right;padding:4px 4px;">點數</td>
+                    <td style="text-align:right;padding:4px 0;">HK$</td>
+                </tr>
+                <tr>
+                    <td style="padding:6px 0;">🎤 錄音轉文字（STT）</td>
+                    <td style="text-align:right;padding:6px 4px;">${fmtPts(sttSec)} 秒</td>
+                    <td style="text-align:right;padding:6px 4px;">${fmtPts(sttCredits)}</td>
+                    <td style="text-align:right;padding:6px 0;">${(sttCredits * MokAgi_Token_Price_HK).toFixed(2)}</td>
+                </tr>
+                <tr>
+                    <td style="padding:6px 0;">🔊 文字轉語音（TTS）</td>
+                    <td style="text-align:right;padding:6px 4px;">${fmtPts(ttsChar)} 字</td>
+                    <td style="text-align:right;padding:6px 4px;">${fmtPts(ttsCredits)}</td>
+                    <td style="text-align:right;padding:6px 0;">${(ttsCredits * MokAgi_Token_Price_HK).toFixed(2)}</td>
+                </tr>
+                <tr style="border-top:1px solid var(--border);">
+                    <td style="padding:8px 0;color:var(--accent);font-weight:700;">語音小計（${audio.count || 0} 筆）</td>
+                    <td></td>
+                    <td style="text-align:right;padding:8px 4px;color:var(--accent);font-weight:700;">${fmtPts(audioCredits)}</td>
+                    <td style="text-align:right;padding:8px 0;color:var(--accent);font-weight:700;">${(audioCredits * MokAgi_Token_Price_HK).toFixed(2)}</td>
+                </tr>
+            </table>
+            <div style="margin-top:7px;font-size:0.75rem;line-height:1.6;color:var(--text3);">
+                ${audio.excluded_count ? "已排除 " + audio.excluded_count + " 筆非計費列（kind=settle 摘要／空 resource）。" : ""}
+                ${audio.unattributed_credits ? "⚠️ 其中 " + fmtPts(audio.unattributed_credits) + " 點未歸屬會員（記錄缺 user_id），已計入全體總額但不出現在個人帳單。" : ""}
+                ${audio.log_exists === false ? "⚠️ 找不到語音計費記錄檔，語音帳暫顯示 0。" : ""}
+                ${audio.skipped_by_model_filter ? "目前套用模型篩選，語音帳不參與（語音無模型維度）。" : ""}
+            </div>
+        </div>`;
+
         // ── Tab Navigation ──
         html += `<div class="tab-nav">
             <button class="tab-btn active" data-tab="tab-agent">🤖 按 Agent 統計</button>
             <button class="tab-btn" data-tab="tab-model">🧠 按模型統計</button>
             <button class="tab-btn" data-tab="tab-recent">🕒 最近調用明細</button>
             <button class="tab-btn" data-tab="tab-conv">💬 最近對話</button>
+            <button class="tab-btn" data-tab="tab-res">🎛️ 按資源統計</button>
         </div>`
 
         // ── Tab: Agent ──
@@ -690,8 +1085,57 @@
         }
         html += `</div>`;
 
+        // ── Tab: 按資源統計（LLM／錄音秒數／TTS 字數 三類並列）──
+        html += `<div class="tab-panel" id="tab-res">`;
+        {
+            const llmMap = {};
+            (data.by_agent || []).forEach(x => { llmMap[x.agent_name || "(未標記)"] = x.tokens || 0; });
+            const names = Array.from(new Set([...Object.keys(llmMap), ...Object.keys(aAgents)]));
+            const rows = names.map(n => {
+                const a = aAgents[n] || {};
+                const llm = Number(llmMap[n]) || 0;
+                const aud = Number(a.credits) || 0;
+                return { name: n, llm: llm, stt: Number(a.stt_sec) || 0, tts: Number(a.tts_char) || 0,
+                         aud: aud, cnt: a.count || 0, pts: llm + aud };
+            }).sort((x, y) => y.pts - x.pts);
+            if (rows.length) {
+                html += `<div class="section"><div style="overflow-x:auto;">
+                <table style="width:100%;border-collapse:collapse;font-size:0.88rem;">
+                    <tr style="color:var(--text3);font-size:0.78rem;border-bottom:1px solid var(--border);">
+                        <td style="padding:6px 4px 6px 0;">Agent</td>
+                        <td style="text-align:right;padding:6px 4px;">🧠 LLM tokens</td>
+                        <td style="text-align:right;padding:6px 4px;">🎤 錄音秒數</td>
+                        <td style="text-align:right;padding:6px 4px;">🔊 TTS 字數</td>
+                        <td style="text-align:right;padding:6px 4px;">合計點數</td>
+                        <td style="text-align:right;padding:6px 0;">HK$</td>
+                    </tr>`;
+                for (const r of rows) {
+                    html += `<tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
+                        <td style="padding:7px 4px 7px 0;">${escapeHtml(r.name)}</td>
+                        <td style="text-align:right;padding:7px 4px;">${formatNum(r.llm)}</td>
+                        <td style="text-align:right;padding:7px 4px;${r.stt ? "color:var(--accent);" : "color:var(--text3);"}">${r.stt ? fmtPts(r.stt) : "-"}</td>
+                        <td style="text-align:right;padding:7px 4px;${r.tts ? "color:var(--accent);" : "color:var(--text3);"}">${r.tts ? fmtPts(r.tts) : "-"}</td>
+                        <td style="text-align:right;padding:7px 4px;">${fmtPts(r.pts)}</td>
+                        <td style="text-align:right;padding:7px 0;">${(r.pts * MokAgi_Token_Price_HK).toFixed(2)}</td>
+                    </tr>`;
+                }
+                html += `<tr style="border-top:1px solid var(--border);font-weight:700;color:var(--accent);">
+                        <td style="padding:9px 4px 9px 0;">合計</td>
+                        <td style="text-align:right;padding:9px 4px;">${formatNum(totalTokens)}</td>
+                        <td style="text-align:right;padding:9px 4px;">${fmtPts(sttSec)}</td>
+                        <td style="text-align:right;padding:9px 4px;">${fmtPts(ttsChar)}</td>
+                        <td style="text-align:right;padding:9px 4px;">${fmtPts(grandCredits)}</td>
+                        <td style="text-align:right;padding:9px 0;">${grandCost.toFixed(2)}</td>
+                    </tr></table></div>
+                <div style="margin-top:9px;font-size:0.75rem;color:var(--text3);line-height:1.55;">三類資源並列供稽核：LLM 為 token 數、錄音為秒數、TTS 為字數；點數欄為換算後（1 點 ≡ 1 token），三類皆已含在合計。</div></div>`;
+            } else {
+                html += `<div class="empty-state"><div class="empty-icon">📭</div><p>暫無資源數據</p></div>`;
+            }
+        }
+        html += `</div>`;
+
         // ── Empty ──
-        if (!data.by_agent?.length && !data.by_model?.length && !data.recent?.length && !data.conversations?.length) {
+        if (!data.by_agent?.length && !data.by_model?.length && !data.recent?.length && !data.conversations?.length && !audioCredits) {
             html = `
             <div class="empty-state">
                 <div class="empty-icon">📭</div>

@@ -16,6 +16,20 @@ import subprocess
 import faulthandler
 import copy
 faulthandler.enable()  # 段錯誤時輸出 Python 棧到 stderr，便於診斷 SIGSEGV
+
+# 2026-10-23 稚：/static 文件類（html/json/txt/md/csv/xml）預設需登入；
+#   資產類（js/css/字型/圖影/音訊/wasm）維持公開 —— api.js 是外部 AI 客服與免費試用 App
+#   的嵌入入口，必須匿名可讀，故不可把整個 /static 鎖掉。
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from static_guard import is_public_doc as _is_public_static_doc
+    from static_guard import DOC_EXTS as _STATIC_DOC_EXT
+except Exception as _sg_err:  # fail-closed：載入失敗時文件類一律需登入
+    print(f'[static-guard] 載入失敗，/static 文件類將全部需登入: {_sg_err}')
+    _STATIC_DOC_EXT = {'.html', '.htm', '.md', '.txt', '.csv', '.xml', '.json'}
+
+    def _is_public_static_doc(_fn):
+        return False
 from flask import Flask, render_template, request, send_from_directory, send_file, Response, jsonify, stream_with_context
 from flask_socketio import SocketIO, join_room
 from watchdog.observers import Observer
@@ -275,7 +289,11 @@ except Exception as _ij_e:
 
 # ===== 集中式閘門補丁（fail-closed，不動 mokagi.py）=====
 try:
-    from tool_policy import install_central_gate as _icg
+    try:
+        from tool_bridge import get_tool as _get_tool
+        _icg = _get_tool("tool_policy").install_central_gate
+    except Exception:
+        from tool_policy import install_central_gate as _icg
     _icg()
 except Exception:
     pass
@@ -1208,12 +1226,18 @@ def _start_sse_chat_session(data):
                 if event.get("rounds"):
                     _save_rounds_to_db(assistant_msg_id, event["rounds"])
                 conv_id = event.get("conv_id")
-                _model_name = event.get("model_name")
+                # ★ idx|2026-11-07 16:40(HK)|回覆模型名真實化|不再信任「全站共用當前模型」：
+                #   優先真實用量 → 其次事件附帶 → 最後才是設定值。
+                _cfg_model = None
+                try:
+                    _cfg_model = (AVAILABLE_MODELS[CURRENT_MODEL_INDEX] or {}).get("name")
+                except Exception:
+                    _cfg_model = None
+                _model_name = _mok_plausible_model(event.get("model_name"))
+                if not _model_name and assistant_msg_id:
+                    _model_name = _resolve_reply_model(agent_name, assistant_msg_id, user_id, fallback=None)
                 if not _model_name:
-                    try:
-                        _model_name = (AVAILABLE_MODELS[CURRENT_MODEL_INDEX] or {}).get("name")
-                    except Exception:
-                        _model_name = None
+                    _model_name = _mok_plausible_model(_cfg_model)
                 if assistant_msg_id and (conv_id or _model_name):
                     _sets = []
                     _vals = []
@@ -1537,13 +1561,14 @@ def api_chat_sse():
             while True:
                 try:
                     event = q.get(timeout=5)
+                    heartbeat_count = 0   # [稚|2026-11-17] 有事件即歸零，避免累計誤判超時
                     yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
                     if event.get('type') == 'done':
                         stream_done = True
                         break
                 except _queue.Empty:
                     heartbeat_count += 1
-                    if heartbeat_count > 120:
+                    if heartbeat_count > (720 if (agent_name in _running_agents) else 120):
                         yield f"data: {json.dumps({'type': 'error', 'content': 'timeout', 'agent': agent_name}, ensure_ascii=False)}\n\n"
                         break
                     yield "data: " + json.dumps({"type": "ping"}, ensure_ascii=False) + "\n\n"
@@ -1654,9 +1679,10 @@ def api_chat_stream_sse(session_id):
             while True:
                 try:
                     q.get(timeout=5)
+                    heartbeat_count = 0   # [稚|2026-11-17] 有事件即歸零：修正「只累加不重置」令長會話被誤判超時
                 except _queue.Empty:
                     heartbeat_count += 1
-                    if heartbeat_count > 120:  # 10 分鐘超時（5 秒心跳）
+                    if heartbeat_count > (720 if (_sse_agents.get(session_id) in _running_agents) else 120):  # 執行中放寬至 60 分鐘，否則 10 分鐘
                         yield f"data: {json.dumps({'type': 'error', 'content': 'timeout'}, ensure_ascii=False)}\n\n"
                         break
                     yield "data: " + json.dumps({"type": "ping"}, ensure_ascii=False) + "\n\n"
@@ -1785,7 +1811,11 @@ def handle_chat_message(data):
         if match:
             page_url = match.group(1).strip()
             try:
-                from web_fetch import handle_web_fetch
+                try:
+                    from tool_bridge import get_tool as _get_tool
+                    handle_web_fetch = _get_tool("web_fetch").handle_web_fetch
+                except Exception:
+                    from web_fetch import handle_web_fetch
                 fetch_result = asyncio.run(handle_web_fetch(
                     {"url": page_url},
                     chat_id=user_id,
@@ -1872,6 +1902,9 @@ def handle_chat_message(data):
             # 🔧 SSE 備援：將事件放入 SSE 隊列（客戶端可通過 /api/chat/stream/<id> 獲取）
             try:
                 with _sse_lock:
+                    # [indexPage|事件冪等化|同一事件會同時經 socket 與 SSE 抵達前端、斷線更會由頭重播；蓋上回合碼+絕對序號，令前端只認一次|20261118_0253(HK)]
+                    event["_turn"] = _sse_session_id
+                    event["_idx"] = len(_sse_buffers[_sse_session_id])
                     _sse_buffers[_sse_session_id].append(event.copy())
                     _trace_reply_event(event, _sse_session_id)
                 _sse_q.put(event.copy())
@@ -1938,12 +1971,18 @@ def handle_chat_message(data):
                 if event.get("rounds"):
                     _save_rounds_to_db(assistant_msg_id, event["rounds"])
                 conv_id = event.get("conv_id")
-                _model_name = event.get("model_name")
+                # ★ idx|2026-11-07 16:40(HK)|回覆模型名真實化|不再信任「全站共用當前模型」：
+                #   優先真實用量 → 其次事件附帶 → 最後才是設定值。
+                _cfg_model = None
+                try:
+                    _cfg_model = (AVAILABLE_MODELS[CURRENT_MODEL_INDEX] or {}).get("name")
+                except Exception:
+                    _cfg_model = None
+                _model_name = _mok_plausible_model(event.get("model_name"))
+                if not _model_name and assistant_msg_id:
+                    _model_name = _resolve_reply_model(agent_name, assistant_msg_id, user_id, fallback=None)
                 if not _model_name:
-                    try:
-                        _model_name = (AVAILABLE_MODELS[CURRENT_MODEL_INDEX] or {}).get("name")
-                    except Exception:
-                        _model_name = None
+                    _model_name = _mok_plausible_model(_cfg_model)
                 if assistant_msg_id and (conv_id or _model_name):
                     _sets = []
                     _vals = []
@@ -2042,6 +2081,52 @@ def handle_chat_message(data):
 
 
 
+
+
+# ★ idx|2026-11-07 16:40(HK)|回覆模型名真實化|舊碼在 done 事件讀 event["model_name"]，
+#   但核心從未在 done 事件附上該欄位，於是每次都退回「全站共用的 CURRENT_MODEL_INDEX」——
+#   任何人切換模型，之後寫入的訊息就會被標成新模型（甚至標成別的會員選的模型）。
+#   對策：以 token_usage 該回合時間窗內的真實用量做多數決；取不到才退回設定值。
+#   純讀取、任何例外都回 fallback，不影響存檔主流程。
+_MOK_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\-]*(?: [A-Za-z0-9._:/\-]+)*$")
+
+
+def _mok_plausible_model(name):
+    """只接受像模型名的字串（防舊資料把 HTML／JS 模板誤寫進 model 欄）。"""
+    n = str(name or "").strip()
+    if not n or len(n) > 64:
+        return None
+    return n if _MOK_MODEL_NAME_RE.match(n) else None
+
+
+def _resolve_reply_model(agent_name, msg_id, user_id=None, fallback=None):
+    """以 token_usage 真實用量，決定「這一則回覆」當時用的模型（同窗多模型取多數）。"""
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn:
+            row = conn.execute("SELECT timestamp FROM chat_history WHERE id = ?", (msg_id,)).fetchone()
+            lo = float(row[0] or 0) if row else 0.0
+            if lo <= 0:
+                return fallback
+            hi = time.time() + 60.0
+            base = ("SELECT model_name, COUNT(*) AS c FROM token_usage "
+                    "WHERE agent_name = ? AND timestamp >= ? AND timestamp < ?")
+            args = [agent_name, lo - 1.0, hi]
+            hit = None
+            if user_id:
+                hit = conn.execute(base + " AND user_id = ? GROUP BY model_name ORDER BY c DESC LIMIT 1",
+                                   args + [str(user_id)]).fetchone()
+            if hit is None:
+                # 退一步：不加身分條件，但要求壓倒性多數（≥80%）才算，避免把並行別人的用量算進來
+                rows = conn.execute(base + " GROUP BY model_name ORDER BY c DESC LIMIT 2", args).fetchall()
+                if rows:
+                    _top = int(rows[0][1] or 0)
+                    _tot = _top + (int(rows[1][1] or 0) if len(rows) > 1 else 0)
+                    if _tot > 0 and _top / float(_tot) >= 0.8:
+                        hit = rows[0]
+        return _mok_plausible_model(hit[0]) if hit else fallback
+    except Exception as _e:
+        print(f"[model-resolve] {_e}")
+        return fallback
 
 
 def _update_user_message_conv_id(agent, conv_id, user_msg_id, user_id=None):
@@ -2263,8 +2348,11 @@ def _voxcpm_upload_ref(agent, ref_path):
             pass
 
 def _voxcpm_generate_download(text, ref_server_path, out_path,
-                              control='自然流暢地朗讀這句話，語氣溫柔自然，聲音自然清晰'):
-    """呼叫 VoxCPM generate + 輪詢 SSE + 下載音檔到 out_path，成功回傳 True"""
+                              control='自然流暢地朗讀這句話，語氣溫柔自然，聲音自然清晰',
+                              prompt_text=''):
+    """呼叫 VoxCPM generate + 輪詢 SSE + 下載音檔到 out_path，成功回傳 True
+    idx|粵語原聲|把參考音逐字稿當作第5個參數並開 ultimate_cloning，
+    否則模型會用參考音的口音硬套粵字，咬字會歪|2026-11-19 06:59:00 (香港)"""
     import urllib.request
     payload = {
         'data': [
@@ -2276,7 +2364,7 @@ def _voxcpm_generate_download(text, ref_server_path, out_path,
                 'orig_name': os.path.basename(ref_server_path),
                 'meta': {'_type': 'gradio.FileData'},
             },
-            False, '', 2.0, False, False,
+            bool(prompt_text), prompt_text, 2.0, False, False,
         ]
     }
     req = urllib.request.Request(
@@ -2363,8 +2451,14 @@ def vtuber_tts():
                     break
         if ref_path:
             try:
+                _prompt = ''
+                try:
+                    with open(os.path.join(_agent_root, agent, '外觀', '原聲.txt'), encoding='utf-8') as _pf:
+                        _prompt = _pf.read().strip()
+                except OSError:
+                    _prompt = ''
                 server_path = _voxcpm_upload_ref(agent, ref_path)
-                if server_path and _voxcpm_generate_download(text, server_path, fpath):
+                if server_path and _voxcpm_generate_download(text, server_path, fpath, prompt_text=_prompt):
                     if os.path.getsize(fpath) > 100:
                         print('[vtuber_tts] VoxCPM 原聲克隆成功 agent=' + agent)
                         return jsonify({'success': True, 'url': '/vtuber/tts/' + fname, 'engine': 'voxcpm'})
@@ -3255,6 +3349,50 @@ def admin_write_credential():
 # ===== 暫存圖片上傳：貼上截圖後先落盤，AI 用 vision 分析完再刪除 =====
 TMP_IMAGE_DIR = os.path.join(os.path.expanduser(f"~/.{MOKAGI_home}"), "_tmp", "images")
 
+class UploadDenied(Exception):
+    """無身分（未登入且無 mok_anon cookie）者禁止暫存上傳。"""
+
+
+def _denied_response(exc):
+    return jsonify({"success": False, "denied": True,
+                    "error": f"{exc} 請重新整理頁面讓系統建立匿名身分，或登入後再上傳。"}), 403
+
+
+def _upload_room(data=None):
+    """上傳暫存的「身分房」根目錄（落點、配額、清理共用同一判斷，不得各寫一份）。
+
+    未登入訪客 -> ~/.mok/_tmp/anon/<sid>/
+    已登入會員 -> ~/.mok/user/<會員帳號>/
+    owner/admin  -> ~/.mok/user/<帳號>/（與會員同制，不進 agent/jobs）
+    無任何身分 -> 直接拒絕（UploadDenied → 403），不回落平面目錄。
+    """
+    try:
+        from output_router import resolve_output_dir, classify_role
+        uid = resolve_tenant(data if isinstance(data, dict) else None)
+        sid = (request.cookies.get("mok_anon") or "").split("|", 1)[0] or None
+        if not uid and not sid:
+            raise UploadDenied("缺少身分（未登入且無 mok_anon cookie），已禁止上傳。")
+        role = classify_role(uid)
+        if role == "admin":
+            return os.path.join(os.path.expanduser(f"~/.{MOKAGI_home}"), "user",
+                                re.sub(r'[^\w.\-\u4e00-\u9fff]', '_', str(uid)) or 'owner')
+        return resolve_output_dir(role, None, user_id=uid, sid=sid)
+    except UploadDenied:
+        raise
+    except Exception as exc:
+        raise UploadDenied(f"身分解析失敗：{exc}")
+
+
+def _upload_dir(kind, data=None):
+    """暫存落點＝身分房/inbox/<kind>；房內再按類型分，清理期可逐類不同。"""
+    _d = os.path.join(_upload_room(data), "inbox", kind)
+    try:
+        os.makedirs(_d, exist_ok=True)
+    except Exception as exc:
+        raise UploadDenied(f"暫存目錄建立失敗：{exc}")
+    return _d
+
+
 @app.route('/api/upload_image', methods=['POST'])
 def upload_image():
     """暫存貼上的截圖/圖片，回傳磁碟路徑給前端，讓 AI 用 vision 工具分析後刪除"""
@@ -3281,28 +3419,20 @@ def upload_image():
         if not safe_name.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp')):
             safe_name += ext
 
-        os.makedirs(TMP_IMAGE_DIR, exist_ok=True)
+        _dir = _upload_dir("image", data)
 
-        # 自動清理：刪除超過 60 分鐘的暫存圖，避免累積
-        try:
-            _now = time.time()
-            for _old in os.listdir(TMP_IMAGE_DIR):
-                _old_path = os.path.join(TMP_IMAGE_DIR, _old)
-                if os.path.isfile(_old_path) and _now - os.path.getmtime(_old_path) > 3600:
-                    os.remove(_old_path)
-        except Exception:
-            pass
-
-        full_path = os.path.join(TMP_IMAGE_DIR, safe_name)
+        full_path = os.path.join(_dir, safe_name)
         if os.path.exists(full_path):
             _stem, _e = os.path.splitext(safe_name)
-            full_path = os.path.join(TMP_IMAGE_DIR, f"{_stem}_{int(time.time() * 1000)}{_e}")
+            full_path = os.path.join(_dir, f"{_stem}_{int(time.time() * 1000)}{_e}")
 
         raw = base64.b64decode(file_data)
         with open(full_path, 'wb') as f:
             f.write(raw)
 
         return jsonify({"success": True, "path": full_path, "filename": os.path.basename(full_path)})
+    except UploadDenied as e:
+        return _denied_response(e)
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
@@ -3328,23 +3458,251 @@ def upload_text():
         if len(content.encode("utf-8", "ignore")) > MAX_TMP_TEXT_BYTES:
             return jsonify({"success": False, "error": "文字過大（上限 2MB）"}), 413
 
-        os.makedirs(TMP_TEXT_DIR, exist_ok=True)
+        _dir = _upload_dir("text", data)
         now = time.time()
-        for old_name in os.listdir(TMP_TEXT_DIR):
-            old_path = os.path.join(TMP_TEXT_DIR, old_name)
-            if os.path.isfile(old_path) and now - os.path.getmtime(old_path) > 3600:
-                try:
-                    os.remove(old_path)
-                except OSError:
-                    pass
 
         filename = f"chat_{int(now * 1000)}_{_uuid.uuid4().hex[:8]}.txt"
-        full_path = os.path.join(TMP_TEXT_DIR, filename)
+        full_path = os.path.join(_dir, filename)
         with open(full_path, 'w', encoding='utf-8') as handle:
             handle.write(content)
         return jsonify({"success": True, "path": full_path, "filename": filename})
+    except UploadDenied as e:
+        return _denied_response(e)
     except Exception as exc:
         return jsonify({"success": False, "error": str(exc)}), 500
+
+
+# ===== 2026-11-17 01:35(HK) indexPage｜通用附件通道（減法版） =====
+# 為何：此前前端按副檔名分五條管線，認不出的落 'other' 分支只記名字、從不上傳 →
+#       模型永遠只收到「(其他檔案類型)」而無路徑。每加一種格式就要補一條 if，補不完。
+# 如何：前端只留一條路；本路由不看副檔名，改用「檔頭魔術數字」判型（副檔名可造假，簽名不會）；
+#       判得出就落該類暫存房（沿用各自清理期），判不出也照樣存好、回路徑＋大小＋前段預覽，
+#       由模型自行決定怎麼處理 → 未知 ≠ 失敗。
+#       配額：同一身分房 inbox 合計 500MB（每人），舊檔由 scripts/inbox_reap.sh 24h 自動清理。
+_FILE_MAX_BYTES = 50 * 1024 * 1024
+_FILE_B64_CHARS = _FILE_MAX_BYTES * 4 // 3 + 8
+_FILE_QUOTA_BYTES = 500 * 1024 * 1024
+_FILE_PREVIEW_CHARS = 200
+# 判型結果 -> 落哪個暫存房（圖／音沿用既有 6h 清理期，其餘 24h）
+_KIND_DIR = {"image": "image", "audio": "audio", "video": "file",
+             "text": "text", "doc": "file", "other": "file"}
+
+
+def _looks_text(raw):
+    """可否安全當文字讀：BOM／可解碼／控制字元佔比低。未知副檔名的設定檔、log、csv 全靠這條。"""
+    sample = raw[:8192]
+    if not sample:
+        return True
+    encs = ["utf-16"] if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else ["utf-8-sig"]
+    encs.append("gb18030")
+    for enc in encs:
+        try:
+            txt = sample.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+        if not txt:
+            continue
+        bad = sum(1 for c in txt if ord(c) < 9 or (13 < ord(c) < 32) or ord(c) == 127)
+        if bad * 200 <= len(txt):        # 控制字元 < 0.5% 視為文字
+            return True
+    return False
+
+
+def _matroska_kind(raw, mime=""):
+    """EBML（WebM／Matroska）分音／影：看 Tracks 內的 TrackType（1=視訊、2=音訊）。
+
+    為何不能一刀切當影片：瀏覽器 MediaRecorder 的錄音同樣是 .webm 開頭 \x1aE\xdf\xa3，
+    舊版一律回 video → 錄音被丟進 inbox/file，stt_transcribe（當時只認 inbox/audio）
+    便 403，結果全部錄音「自動轉寫失敗」。音／影只能靠容器內的軌道型別分辨。
+    """
+    head = raw[:262144]
+    has_audio = b"\x83\x81\x02" in head          # TrackType=2 音訊軌
+    has_video = b"\x83\x81\x01" in head          # TrackType=1 視訊軌
+    _is_webm = b"webm" in head[:64]
+
+    def _pack(prefix):
+        return prefix + ("/webm" if _is_webm else "/x-matroska")
+
+    if has_audio and not has_video:
+        return "audio", _pack("audio"), "WebM 音頻"
+    if has_video:
+        return "video", _pack("video"), "WebM 影片（含音軌）" if has_audio else "WebM 影片"
+    # 未見軌道宣告（極短／截斷檔）：先信前端告知的 MIME，再退回錄音（本系統最常見）
+    _m = (mime or "").split(";")[0].strip().lower()
+    if _m.startswith("audio/"):
+        return "audio", _m, "WebM 音頻"
+    return "audio", "audio/webm", "WebM 音頻"
+
+
+def _sniff_kind(raw, filename="", mime=""):
+    """以檔頭魔術數字判型，回 (kind, mime, label)。
+
+    kind 沿用前端既有管線名：image/audio/video/text/doc/other。
+    判不出來回 ('other', '', '未知格式')——仍然照樣存檔，未知不等於失敗。
+    """
+    h = raw[:4096]
+
+    # ── 圖片
+    if h.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image", "image/png", "PNG 圖片"
+    if h.startswith(b"\xff\xd8\xff"):
+        return "image", "image/jpeg", "JPEG 圖片"
+    if h.startswith(b"GIF87a") or h.startswith(b"GIF89a"):
+        return "image", "image/gif", "GIF 圖片"
+    if len(h) > 12 and h[:4] == b"RIFF" and h[8:12] == b"WEBP":
+        return "image", "image/webp", "WebP 圖片"
+    if h.startswith(b"BM") and len(h) > 14:
+        return "image", "image/bmp", "BMP 圖片"
+    if h.startswith(b"II*\x00") or h.startswith(b"MM\x00*"):
+        return "image", "image/tiff", "TIFF 圖片"
+
+    # ── 音頻／影片
+    if len(h) > 12 and h[:4] == b"RIFF" and h[8:12] == b"WAVE":
+        return "audio", "audio/wav", "WAV 音頻"
+    if len(h) > 12 and h[:4] == b"RIFF" and h[8:12] == b"AVI ":
+        return "video", "video/x-msvideo", "AVI 影片"
+    if h.startswith(b"OggS"):
+        return "audio", "audio/ogg", "Ogg 音頻"
+    if h.startswith(b"ID3") or h[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xfa"):
+        return "audio", "audio/mpeg", "MP3 音頻"
+    if h.startswith(b"fLaC"):
+        return "audio", "audio/flac", "FLAC 音頻"
+    if h.startswith(b"#!AMR"):
+        return "audio", "audio/amr", "AMR 音頻"
+    if h.startswith(b"\x1aE\xdf\xa3"):
+        return _matroska_kind(raw, mime)
+    if len(h) > 12 and h[4:8] == b"ftyp":
+        _brand = h[8:12]
+        if _brand in (b"heic", b"heix", b"hevc", b"mif1", b"msf1"):
+            return "image", "image/heic", "HEIC 圖片"      # iPhone 相片，勿當成 MP4
+        if _brand == b"avif":
+            return "image", "image/avif", "AVIF 圖片"
+        if _brand in (b"M4A ", b"M4B "):
+            return "audio", "audio/mp4", "M4A 音頻"
+        return "video", "video/mp4", "MP4 影片"
+
+    # ── 文件
+    if h.startswith(b"%PDF-"):
+        return "doc", "application/pdf", "PDF"
+    if h.startswith(b"PK\x03\x04"):
+        head8 = raw[:16384]
+        if b"word/" in head8:
+            return "doc", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "DOCX"
+        if b"xl/" in head8:
+            return "doc", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "XLSX"
+        if b"ppt/" in head8:
+            return "doc", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "PPTX"
+        if b"mimetypeapplication/epub" in head8:
+            return "doc", "application/epub+zip", "EPUB"
+        return "doc", "application/zip", "ZIP 壓縮檔"
+    if h.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        return "doc", "application/msword", "舊版 Office（DOC/XLS/PPT）"
+    if h.startswith(b"{\\rtf"):
+        return "text", "application/rtf", "RTF 文件"
+
+    # ── 其他二進位（照樣存，交模型決定）
+    for sig, _m, _l in ((b"Rar!", "application/vnd.rar", "RAR 壓縮檔"),
+                        (b"7z\xbc\xaf\x27\x1c", "application/x-7z-compressed", "7z 壓縮檔"),
+                        (b"\x1f\x8b", "application/gzip", "GZIP 壓縮檔"),
+                        (b"BZh", "application/x-bzip2", "BZIP2 壓縮檔"),
+                        (b"SQLite format 3\x00", "application/vnd.sqlite3", "SQLite 資料庫"),
+                        (b"\x7fELF", "application/x-elf", "ELF 執行檔"),
+                        (b"\x00asm", "application/wasm", "WebAssembly"),
+                        (b"\xca\xfe\xba\xbe", "application/java-vm", "Java class")):
+        if h.startswith(sig):
+            return "other", _m, _l
+
+    # ── 文字（最後才試，因為它「沒有簽名」）
+    if _looks_text(raw):
+        return "text", "text/plain", "純文字"
+    return "other", "", "未知格式"
+
+
+def _file_preview(raw, kind):
+    """給模型的前段預覽：文字給前 200 字；二進位給檔頭 24 bytes 十六進位（模型可自行認簽名）。"""
+    if kind == "text":
+        for enc in ("utf-8-sig", "utf-16", "gb18030"):
+            try:
+                return re.sub(r"\s+", " ", raw[:8192].decode(enc))[:_FILE_PREVIEW_CHARS]
+            except (UnicodeDecodeError, LookupError):
+                continue
+        return ""
+    return " ".join("%02x" % b for b in raw[:24])
+
+
+def _dir_bytes(path):
+    """目錄實際佔用（配額用）。只算檔案、不跟隨 symlink。"""
+    total = 0
+    for _r, _dirs, _files in os.walk(path):
+        for _n in _files:
+            try:
+                _p = os.path.join(_r, _n)
+                if not os.path.islink(_p):
+                    total += os.path.getsize(_p)
+            except OSError:
+                pass
+    return total
+
+
+@app.route('/api/upload_file', methods=['POST'])
+def upload_file():
+    """通用附件落盤（前端唯一入口）：判型 → 配額 → 落對應暫存房 → 回路徑／類型／前段預覽。"""
+    try:
+        data = request.get_json(silent=True) or {}
+        file_data = data.get('data', '')
+        filename = data.get('filename', '')
+        if not file_data:
+            return jsonify({"success": False, "error": "Missing data"}), 400
+        if len(file_data) > _FILE_B64_CHARS:
+            return jsonify({"success": False, "error": "檔案過大（上限 50MB）"}), 413
+        try:
+            raw = base64.b64decode(file_data)
+        except Exception:
+            return jsonify({"success": False, "error": "檔案內容不是有效的 base64"}), 400
+        if len(raw) > _FILE_MAX_BYTES:
+            return jsonify({"success": False, "error": "檔案過大（上限 50MB）"}), 413
+
+        kind, mime, label = _sniff_kind(raw, filename, data.get('mime_type', ''))
+
+        _room = _upload_room(data)
+        _used = _dir_bytes(os.path.join(_room, "inbox"))
+        if _used + len(raw) > _FILE_QUOTA_BYTES:
+            return jsonify({
+                "success": False, "code": "quota_exceeded",
+                "error": "附件空間不足：已用 %.1fMB／上限 %dMB（舊檔 24 小時自動清理）"
+                         % (_used / 1048576.0, _FILE_QUOTA_BYTES // 1048576),
+                "quota": {"used": _used, "limit": _FILE_QUOTA_BYTES}}), 413
+
+        safe_name = re.sub(r'[^\w.\-\u4e00-\u9fff]', '_', filename or '').lstrip('.')
+        if not safe_name:
+            safe_name = "file_%d" % int(time.time() * 1000)
+        # 判型與副檔名不符（或無副檔名）：補上正確副檔名，免得下游 doc_read／vision 再誤判一次
+        if not os.path.splitext(safe_name)[1] and mime:
+            _ext = mimetypes.guess_extension(mime.split(';')[0]) or ''
+            if _ext:
+                safe_name += _ext
+
+        _dir = _upload_dir(_KIND_DIR.get(kind, "file"), data)
+        full_path = os.path.join(_dir, safe_name)
+        if os.path.exists(full_path):
+            _stem, _e = os.path.splitext(safe_name)
+            full_path = os.path.join(_dir, "%s_%d%s" % (_stem, int(time.time() * 1000), _e))
+
+        with open(full_path, 'wb') as f:
+            f.write(raw)
+        try:
+            os.chmod(full_path, 0o640)
+        except OSError:
+            pass
+
+        return jsonify({"success": True, "path": full_path, "filename": os.path.basename(full_path),
+                        "size": len(raw), "kind": kind, "mime": mime, "label": label,
+                        "preview": _file_preview(raw, kind),
+                        "quota": {"used": _used + len(raw), "limit": _FILE_QUOTA_BYTES}})
+    except UploadDenied as e:
+        return _denied_response(e)
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 
 @app.route('/api/upload_audio', methods=['POST'])
@@ -3374,29 +3732,232 @@ def upload_audio():
         if not safe_name.lower().endswith(('.webm', '.ogg', '.m4a', '.mp3', '.wav', '.aac', '.opus', '.mp4')):
             safe_name += ext
 
-        os.makedirs(TMP_AUDIO_DIR, exist_ok=True)
+        _dir = _upload_dir("audio", data)
 
-        try:
-            _now = time.time()
-            for _old in os.listdir(TMP_AUDIO_DIR):
-                _old_path = os.path.join(TMP_AUDIO_DIR, _old)
-                if os.path.isfile(_old_path) and _now - os.path.getmtime(_old_path) > 3600:
-                    os.remove(_old_path)
-        except Exception:
-            pass
-
-        full_path = os.path.join(TMP_AUDIO_DIR, safe_name)
+        full_path = os.path.join(_dir, safe_name)
         if os.path.exists(full_path):
             _stem, _e = os.path.splitext(safe_name)
-            full_path = os.path.join(TMP_AUDIO_DIR, f"{_stem}_{int(time.time() * 1000)}{_e}")
+            full_path = os.path.join(_dir, f"{_stem}_{int(time.time() * 1000)}{_e}")
 
         raw = base64.b64decode(file_data)
         with open(full_path, 'wb') as f:
             f.write(raw)
 
         return jsonify({"success": True, "path": full_path, "filename": os.path.basename(full_path)})
+    except UploadDenied as e:
+        return _denied_response(e)
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
+
+# ===== 2026-11-15 07:18(HK) indexPage｜錄音先轉文字，再由會員修改後才送出 =====
+# 為何：舊流程＝錄音 → 交模型 → 模型叫 stt → 轉寫結果直接當提問送出。
+#       會員改不到錯字，而且每次轉寫都多燒一輪 LLM token。
+# 現在：錄完即在此端點轉寫（完全不經 LLM），文字交回前端輸入框，會員改好才送出。
+# 計費：沿用 tools/stt.py 既有的 stt_audio_sec（價目表 75 點／音頻秒），
+#       身分取本請求 tenant，逐次 settle；與語音回覆（tts_char）同一本帳、同一口徑。
+# 影響面：只新增一條路由 + 兩個私有函式，未改任何既有路由；未重啟時前端自動退回舊行為。
+_STT_EXTS = ('.webm', '.ogg', '.m4a', '.mp3', '.wav', '.aac', '.opus', '.mp4')
+
+
+def _stt_roots(tenant, data=None):
+    """本次請求可讀的音頻根目錄＝整個身分房的 inbox（不限子目錄），仍嚴格綁 tenant。
+
+    為何放寬：inbox/audio、inbox/file 只是「落點分類」，不是「能力分類」。
+    2026-11-17 曾因 WebM 錄音被判成 video 落 inbox/file，本端點只認 inbox/audio，
+    於是四段錄音全部 403 → 全部「自動轉寫失敗」。判型可以改進，但不該令能轉的音檔被拒收。
+    """
+    roots = []
+    _d = data if isinstance(data, dict) else None
+    for _get in (lambda: _upload_dir("audio", _d), lambda: os.path.join(_upload_room(_d), "inbox")):
+        try:
+            roots.append(_get())
+        except Exception:
+            pass
+    return [os.path.realpath(r) for r in roots]
+
+
+@app.route('/api/stt_transcribe', methods=['POST'])
+def stt_transcribe():
+    """錄音 → 文字（不經 LLM）。回 {"success":true,"text":...,"model":...}。"""
+    try:
+        data = request.get_json(silent=True) or {}
+        tenant = resolve_tenant(data)
+        if not tenant:
+            # 訪客：與 upload_audio 同一政策，只認 cookie 的匿名 sid，絕不回落 admin
+            _sid0 = (request.cookies.get('mok_anon') or '').split('|', 1)[0]
+            tenant = ('web_guest_' + _sid0) if _sid0 else None
+        if not tenant:
+            return jsonify({"success": False, "error": "身份未識別"}), 401
+        path = (data.get('path') or '').strip()
+        if not path:
+            return jsonify({"success": False, "error": "缺少 path"}), 400
+        real = os.path.realpath(path)
+        if not any(real == _r or real.startswith(_r + os.sep) for _r in _stt_roots(tenant, data)) \
+                or not os.path.isfile(real):
+            return jsonify({"success": False, "error": "檔案不在本次身分的暫存區"}), 403
+        # [indexPage|轉寫不靠副檔名|不在白名單時改看檔頭，真音／影就放行；未知副檔名的錄音不再被擋|20261116_1828(HK)]
+        if os.path.splitext(real)[1].lower() not in _STT_EXTS:
+            try:
+                with open(real, "rb") as _fh:
+                    _k2 = _sniff_kind(_fh.read(262144), os.path.basename(real), "")[0]
+            except Exception:
+                _k2 = "other"
+            if _k2 not in ("audio", "video"):
+                return jsonify({"success": False, "error": "不支援的音頻格式"}), 400
+
+        _mod = tool_handler.get_tools().get('stt')
+        if _mod is None:
+            return jsonify({"success": False, "error": "stt 工具未載入"}), 503
+
+        _args = {'file_path': real,
+                 'model': (data.get('model') or 'small'),
+                 'language': (data.get('language') or 'zh')}
+        _agent = str(data.get('agent') or 'indexPage')[:64]
+        try:
+            from billing import billing_ctx, settle
+        except Exception:
+            import sys as _sys
+            _core = os.path.join(os.path.expanduser("~"), '.mok', 'core')
+            if _core not in _sys.path:
+                _sys.path.insert(0, _core)
+            from billing import billing_ctx, settle
+
+        with billing_ctx(user_id=str(tenant), agent_name=_agent) as _ctx:
+            _raw = _mod.handle_stt(_args, chat_id=str(tenant))
+            try:
+                settle(_ctx.get('turn_id'))
+            except Exception:
+                pass
+
+        try:
+            _res = json.loads(_raw) if isinstance(_raw, str) else (_raw or {})
+        except Exception:
+            _res = {"success": False, "error": "轉寫結果無法解析"}
+        return jsonify(_res)
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+# [indexPage|連續對話自動朗讀|給聊天頁一條「文字→語音」會員接口：沿用 tools/tts（edge-tts／粵語女聲／按字計費／私密目錄 /tts/<key>/<file> 驗身分），不另寫生成邏輯|20261115_1642(HK)]
+@app.route("/api/tts_say", methods=["POST"])
+def tts_say():
+    """文字 → 語音（不經 LLM）。回 {"success":true,"url":...}。"""
+    try:
+        data = request.get_json(silent=True) or {}
+        tenant = resolve_tenant(data)
+        if not tenant:
+            _sid0 = (request.cookies.get("mok_anon") or "").split("|", 1)[0]
+            tenant = ("web_guest_" + _sid0) if _sid0 else None
+        if not tenant:
+            return jsonify({"success": False, "error": "身份未識別"}), 401
+        text = (data.get("text") or "").strip()
+        if not text:
+            return jsonify({"success": False, "error": "缺少 text"}), 400
+        text = text[:800]
+        _mod = tool_handler.get_tools().get("tts")
+        if _mod is None:
+            return jsonify({"success": False, "error": "tts 工具未載入"}), 503
+        _agent = str(data.get("agent") or "indexPage")[:64]
+        # idx|原聲克隆|把 agent 名傳給 tts 工具，令回覆語音可用該 agent 自己的原聲|2026-11-19 06:58:00 (香港)
+        _args = {"text": text, "voice": str(data.get("voice") or "cantonese")[:32], "agent": _agent}
+        try:
+            from billing import billing_ctx, settle
+        except Exception:
+            import sys as _sys
+            _core = os.path.join(os.path.expanduser("~"), ".mok", "core")
+            if _core not in _sys.path:
+                _sys.path.insert(0, _core)
+            from billing import billing_ctx, settle
+        with billing_ctx(user_id=str(tenant), agent_name=_agent) as _ctx:
+            _raw = asyncio.run(_mod.handle_tts(_args, chat_id=str(tenant), platform="web"))
+            try:
+                settle(_ctx.get("turn_id"))
+            except Exception:
+                pass
+        try:
+            _res = json.loads(_raw) if isinstance(_raw, str) else (_raw or {})
+        except Exception:
+            _res = {"success": False, "error": "語音結果無法解析"}
+        return jsonify(_res)
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+# ===== 2026-10-25 房間歸屬判定（凜／editlock E4918）=====
+# 病根：/api/raw 過去只驗 ALLOWED_PATHS。任何已登入會員（free/pro/vip）只要知道路徑，
+#        就能讀取 .mok/agent/<他人房間>/soul、logs —— 跨會員、跨 agent 的越權讀取。
+# 修法：非 admin/root 時，房間路徑必須屬於自己（本人帳號，或 agent_owners 內自己擁有的 agent）。
+# 範圍：只約束「房間路徑」(.mok/agent/<房間>/…)。共用資產(.mok/html、skill、work、MOK_AI、
+#        .openclaw、.hermes) 沿用原有白名單規則，避免誤傷既有會員功能（圖檔、技能文件下載）。
+# 原則：fail-closed。無身分、含點段、判定例外 → 一律拒。
+_RRAW_MEMBER_DB = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    'mok_web', '會員系統_202608311340', 'member.db')
+RRAW_INCLUDE_OWNED_AGENTS = True   # 要更嚴（只准本人帳號名）改 False
+_RRAW_OWN_CACHE = {}
+_RRAW_OWN_TTL = 30.0
+
+
+def _raw_has_dotdot(rel):
+    '''路徑中任一段為 .. 即視為越界嘗試。'''
+    s = str(rel or '').replace(chr(92), '/')
+    return '..' in [p for p in s.split('/') if p]
+
+
+def _raw_room_owner(rel):
+    '''從 .mok/agent/<房間>/… 取房間名；非房間路徑回 None。'''
+    r = str(rel or '').replace(chr(92), '/').lstrip('/')
+    for pre in ('.mok/agent/', 'home/ubuntu/.mok/agent/'):
+        if r.startswith(pre):
+            rest = r[len(pre):]
+            if rest:
+                return rest.split('/')[0]
+    return None
+
+
+def _raw_own_rooms(uname):
+    '''本人帳號名 + agent_owners 內自己擁有的 agent；讀取失敗時只認本人（fail-closed）。'''
+    u = str(uname or '').strip()
+    if not u:
+        return set()
+    now = time.time()
+    hit = _RRAW_OWN_CACHE.get(u)
+    if hit and hit[0] > now:
+        return hit[1]
+    own = {u}
+    if RRAW_INCLUDE_OWNED_AGENTS:
+        try:
+            con = sqlite3.connect('file:%s?mode=ro' % _RRAW_MEMBER_DB, uri=True, timeout=2.0)
+            try:
+                for row in con.execute('SELECT agent FROM agent_owners WHERE owner=?', (u,)):
+                    if row[0]:
+                        own.add(str(row[0]))
+            finally:
+                con.close()
+        except Exception as e:
+            print('[raw房間閘] 讀 agent_owners 失敗（維持僅本人）: %r' % (e,), flush=True)
+    _RRAW_OWN_CACHE[u] = (now + _RRAW_OWN_TTL, own)
+    return own
+
+
+def _raw_room_allowed(rel):
+    '''True=放行、False=拒、None=非房間路徑（沿用原有白名單規則）。'''
+    try:
+        if _raw_has_dotdot(rel):
+            return False
+        room = _raw_room_owner(rel)
+        if room is None:
+            return None
+        if room in ('.', '..', '') or '/' in room or chr(92) in room:
+            return False
+        me = _session_member_user()
+        if not me:
+            return False
+        return room in _raw_own_rooms(me)
+    except Exception as e:
+        print('[raw房間閘] 判定例外（fail-closed）: %r' % (e,), flush=True)
+        return False
+
 
 @app.route('/api/raw/<path:sub_path>')
 def send_raw_file(sub_path):
@@ -3407,6 +3968,10 @@ def send_raw_file(sub_path):
         return "Unauthorized", 403
     if not any(normalized.startswith(p) for p in ALLOWED_PATHS):
         return "Unauthorized", 403
+    # 2026-10-25 房間歸屬（凜／E4918）：核心自身防守，不依賴外部補丁。
+    if not _is_privileged_session():
+        if _raw_room_allowed(normalized) is False:
+            return "Unauthorized", 403
     directory = os.path.join(WATCH_PATH, os.path.dirname(sub_path))
     filename = os.path.basename(sub_path)
     return send_from_directory(directory, filename)
@@ -3544,7 +4109,8 @@ def get_env_files_api():
     # 20261015（稚）：last_active 查詢全程共用 1 條連線，避免每個 agent 各開一條連線造成連線風暴。
     _la_conn = None
     try:
-        _la_conn = sqlite3.connect(DB_PATH, timeout=30)
+        # 2026-10-21（github官）：匿名不開 last_active 連線（減少匿名可觸發的 DB 負載）
+        _la_conn = sqlite3.connect(DB_PATH, timeout=30) if _session_member_user() else None
     except Exception as e:
         print(f"開啟 last_active 連線失敗: {e}")
     agents = []
@@ -3555,6 +4121,7 @@ def get_env_files_api():
         desc = ''
         tags = ''
         group = ''
+        start_msg = ''  # 20261022 B案：這間房自己的開場白 MOK_start_msg
         config_path = os.path.join(ENV_DIR, agent_name, f)
         try:
             with open(config_path, 'r', encoding='utf-8') as cf:
@@ -3580,6 +4147,11 @@ def get_env_files_api():
                         if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
                             val = val[1:-1]
                         tags = val
+                    if line.startswith('MOK_start_msg='):
+                        val = line.split('=', 1)[1].strip()
+                        if (val.startswith(chr(34)) and val.endswith(chr(34))) or (val.startswith(chr(39)) and val.endswith(chr(39))):
+                            val = val[1:-1]
+                        start_msg = val
                     if line.startswith('MOK_AGENT_group='):
                         group = line.split('=', 1)[1].strip()
         except:
@@ -3614,7 +4186,13 @@ def get_env_files_api():
         _others_running = any((t or "") != (_caller_tenant or "") for t in _live_tenants)
         if (not _live_tenants) and (agent_name in _running_agents):
             _own_running = True  # 無法判定租戶時，維持舊行為
-        agents.append({"name": agent_name, "file": f, "icon": icon, "post": post, "desc": desc, "tags": tags, "group": group, "last_active": last_active, "is_running": _own_running, "others_running": _others_running})
+        if _session_member_user():
+            agents.append({"name": agent_name, "file": f, "icon": icon, "post": post, "desc": desc, "tags": tags, "group": group, "start_msg": start_msg, "last_active": last_active, "is_running": _own_running, "others_running": _others_running})
+        else:
+            # 2026-10-23（idx）：主人指示走 B 案——分類對訪客是賣點，放行真實 group；
+            # 其餘最小化照舊（post／desc／tags／last_active／誰正在跑 一律不外洩）。
+            # 已知代價：訪客會見到 金／水／法／ai勞工處／MOKAGI_game_1 等內部代號（主人已明示接受）。
+            agents.append({"name": agent_name, "file": f, "icon": icon, "post": "", "desc": "", "tags": "", "group": group, "start_msg": start_msg, "last_active": 0, "is_running": False, "others_running": False})
 
     # ----- 按 last_active 降序排序（最新排最前）-----
     agents.sort(key=lambda x: x.get('last_active', 0), reverse=True)
@@ -3704,14 +4282,14 @@ def create_agent():
     if os.path.exists(dot_file):
         return {"status": "error", "message": f"'{name}' 已存在，請更換名字"}, 400
     # 下載模板
-    template_url = "https://raw.githubusercontent.com/MOK2026/MOKAGI/refs/heads/main/env.env"
+    template_url = "https://raw.githubusercontent.com/MOK2026/MOKAGI/refs/heads/main/env.env.example"
     try:
         with urllib.request.urlopen(template_url) as resp:
             content = resp.read().decode('utf-8')
     except Exception as e:
         return {"status": "error", "message": f"下載模板失敗: {str(e)}"}, 500
     # 替換佔位符
-    content = content.replace('__MOK_AGENT_NAME_PLACEHOLDER__', name)
+    content = content.replace('__MOK_AGENT_NAME_PLACEHOLDER__', name) + ('' if 'MOK_max_iterations' in content else '\n# 2026-10-25（泠）：主人指示　每個 agent 都必須有 MOK_max_iterations\n# 未設 → 讀程式碼預設 10；設了主人可隨時改\nMOK_max_iterations=99\n')
     # 2026-10-19（稚）：新建 agent 一併寫入 VISION_MODEL，與既有侍女設定一致
     # 遠端模板 env.env 未含此行時補上；優先用 ~/.mok/env.env 的值（單一真相），否則系統預設
     if "VISION_MODEL" not in content:
@@ -4324,6 +4902,415 @@ def api_price():
         return jsonify(to_dict())
     except Exception as e:
         return jsonify({"currency": "HKD", "price_per_million": 68, "price_per_token": 0.000068, "setup_fee": 5000, "github": "https://github.com/MOK2026/MOKAGI", "display": {"per_million": "HK$68 / 百萬 token", "setup_fee": "HK$5,000"}})
+# ===== KOL 報價頁收費 API（2026-10-26 token女）=====
+# 主人核定四項（2026-10-26）：
+#   1(a) 每撳一個鍵（複製摘要／列印存 PDF）各扣 HK$20 等值 token
+#   2(a) 由登入會員本人付費
+#   3(b) 未登入可預覽報價，兩鍵須登入才能用
+#   4(a) 失敗（剪貼簿被封／列印未啟動）全額退回
+# 原則：金額唯一來源 = core/mok_price.py，不接受前端上報金額；扣費明細記入 ledger.meta 供退款原路回填。
+KOL_QUOTE_HKD = 20.0
+
+
+def _kol_member_mod():
+    """取得「會員系統」補丁模組（保丁用 importlib 載成獨立模組 mokweb_patch_*）。
+
+    ⚠️ 2026-10-26 實測踩坑：保丁用 spec.loader.exec_module() 把每個補丁載進
+    **自己的模組命名空間**，因此 _connect / _check_balance / _policy_unlimited /
+    PAID_FLOOR / sync_plan / _db_lock 全部不在 mok_web 的 globals。
+    在 mok_web.py 直接呼叫裸名 -> NameError -> 未被捕捉（CATCH_ALL_EXCEPTIONS=False）
+    -> Flask InternalServerError -> 前端只看到 werkzeug 的
+    「The server encountered an internal error...」= 截圖那個 500。
+    故本檔一律經此函式取模組，不假設裸名存在。
+    """
+    import sys as _s
+    import types as _t
+    _NEED = ('_connect', '_db_lock', '_check_balance', '_policy_unlimited',
+             'sync_plan', 'PAID_FLOOR')
+    _m = _s.modules.get('mokweb_patch_會員系統_202608311340')
+    if _m is not None and all(hasattr(_m, _k) for _k in _NEED):
+        return _m
+    # 保丁用 module_from_spec + exec_module 手動載入，不會登記到 sys.modules，
+    # 故改由「已註冊路由的 view 函式 __globals__」反查補丁命名空間（一定存在）。
+    _vs = list(app.view_functions.values())
+    for _fn in _vs:                      # 第一輪：優先「會員系統」補丁的命名空間
+        if '會員系統' in str(getattr(_fn, '__module__', '') or ''):
+            _g = getattr(_fn, '__globals__', None)
+            if _g and all(_k in _g for _k in _NEED):
+                return _t.SimpleNamespace(**_g)
+    for _fn in _vs:                      # 第二輪：其餘（只認六個鍵齊全者）
+        _g = getattr(_fn, '__globals__', None)
+        if _g and all(_k in _g for _k in _NEED):
+            return _t.SimpleNamespace(**_g)
+    return None
+
+
+
+
+# ===== VIP 方案閘（2026-10-26 token女，主人指示）=====
+# 主人原話：「不應該只是我用，是要給客用的」「修改回它，要 VIP 可以用」。
+# 規則：收費鍵（charge）限 vip / admin / root；free、pro 回 403 plan_required。
+# 退款（refund）刻意不加此閘：退款是已收款的債，方案降級後仍須可退，否則帳不平。
+KOL_QUOTE_ALLOW_PLANS = ('vip', 'admin', 'root')
+
+
+def _kol_quote_plan_gate(_u):
+    """回傳 (ok, plan)。查不到方案 → fail-closed（不放行）。"""
+    _M = _kol_member_mod()
+    if _M is None:
+        return (False, None)
+    try:
+        _c = _M._connect()
+        try:
+            _r = _c.execute('SELECT plan FROM users WHERE username=?', (_u,)).fetchone()
+        finally:
+            _c.close()
+    except Exception:
+        return (False, None)
+    if not _r:
+        return (False, None)
+    try:
+        _pl = str(_r['plan'] or '').strip().lower()
+    except Exception:
+        _pl = str(_r[0] or '').strip().lower()
+    return (_pl in KOL_QUOTE_ALLOW_PLANS, _pl)
+
+
+def _kol_quote_cost_tokens():
+    """HK$20 等值 token 數（單價取 core/mok_price.py，向上取整）。"""
+    import math as _m
+    _ppt = 0.000068
+    try:
+        _core = os.path.join(os.path.expanduser(f"~/.{MOKAGI_home}"), "core")
+        if _core not in sys.path:
+            sys.path.insert(0, _core)
+        from mok_price import to_dict as _mpd
+        _v = float((_mpd() or {}).get("price_per_token") or 0)
+        if _v > 0:
+            _ppt = _v
+    except Exception:
+        pass
+    try:
+        return int(_m.ceil(float(KOL_QUOTE_HKD) / _ppt))
+    except Exception:
+        return 294118
+
+
+@app.route('/api/kol_quote/cost')
+def kol_quote_cost():
+    """公開：本頁收費標準（未登入亦可讀，用於頁面明示價格）。"""
+    _need = _kol_quote_cost_tokens()
+    return jsonify({'success': True, 'hkd': KOL_QUOTE_HKD, 'need_tokens': _need,
+                    'currency': 'HKD'})
+
+
+@app.route('/api/kol_quote/charge', methods=['POST'])
+def kol_quote_charge():
+    """扣一次費用（HK$20 等值 token）。未登入 401；餘額不足 402；同一 idem 不重複扣。"""
+    _u = _session_member_user()
+    if not _u:
+        return jsonify({'success': False, 'error': 'login_required',
+                        'message': '請先登入會員再使用此功能'}), 401
+    _M = _kol_member_mod()
+    if _M is None:
+        return jsonify({'success': False, 'error': 'member_module_unavailable',
+                        'message': '會員系統模組未就緒，請稍後再試'}), 503
+    _pl_ok, _pl_name = _kol_quote_plan_gate(_u)
+    if not _pl_ok:
+        return jsonify({'success': False, 'error': 'plan_required',
+                        'message': '此功能限 VIP 會員使用（目前方案：%s），請先升級 VIP。'
+                                   % (_pl_name or '未知'),
+                        'plan': _pl_name}), 403
+    _d = request.get_json(silent=True) or {}
+    _act = str(_d.get('action') or '').strip()
+    _idem = str(_d.get('idem') or '').strip()
+    if _act not in ('copy', 'print'):
+        return jsonify({'success': False, 'error': 'bad_action'}), 400
+    if not _idem or len(_idem) > 64:
+        return jsonify({'success': False, 'error': 'bad_idem'}), 400
+    _need = _kol_quote_cost_tokens()
+    _key = 'kolq:%s:%s:%s' % (_u, _act, _idem)
+
+    # 1) 冪等：同一筆已扣過 → 回原結果，不重複扣
+    _c1 = _M._connect()
+    try:
+        _pre = _c1.execute('SELECT delta_tokens, balance_after FROM ledger WHERE idem_key=?',
+                           (_key,)).fetchone()
+    finally:
+        _c1.close()
+    if _pre:
+        return jsonify({'success': True, 'duplicate': True, 'tx': _key,
+                        'charged': abs(int(_pre['delta_tokens'] or 0)),
+                        'balance_after': int(_pre['balance_after'] or 0)})
+
+    # 2) 餘額檢查（沿用會員系統既有規則，含跨月回補判定）
+    try:
+        _ok, _msg = _M._check_balance(_u, _need)
+    except Exception as _e:
+        return jsonify({'success': False, 'error': 'balance_check_failed:' + str(_e)}), 500
+    if not _ok:
+        return jsonify({'success': False, 'error': 'insufficient', 'message': _msg,
+                        'need_tokens': _need}), 402
+
+    # 3) 扣費（單一交易寫 users + usage + ledger）
+    _c2 = _M._connect()
+    try:
+        with _M._db_lock:
+            _r = _c2.execute('SELECT free_balance, paid_balance, plan FROM users WHERE username=?',
+                             (_u,)).fetchone()
+            if not _r:
+                return jsonify({'success': False, 'error': 'no_user'}), 404
+            _free = int(_r['free_balance'] or 0)
+            _paid = int(_r['paid_balance'] or 0)
+            _unl = _M._policy_unlimited({'username': _u, 'plan': _r['plan']})
+            _rest = int(_need)
+            _use_free = min(_free, _rest) if _free > 0 else 0
+            _free -= _use_free
+            _rest -= _use_free
+            _use_paid = 0
+            if _rest > 0:
+                _floor = (-10 ** 18) if _unl else _M.PAID_FLOOR
+                _room = max(0, _paid - _floor)
+                _use_paid = min(_room, _rest)
+                _paid -= _use_paid
+                _rest -= _use_paid
+            if _rest > 0:
+                # ★ 帳要平（2026-10-26 token女）：可用額度不足全額時「不得部分扣」，
+                #   否則會出現「實扣 100,000、帳本記 294,118」的差額 → 帳不平。
+                return jsonify({'success': False, 'error': 'insufficient',
+                                'message': '可用額度不足本次 HK$20 等值 token，請充值後再試',
+                                'need_tokens': _need, 'short_tokens': int(_rest)}), 402
+            _after = _free + _paid
+            _meta = {'action': _act, 'hkd': KOL_QUOTE_HKD, 'price_tokens': _need,
+                     'free_use': _use_free, 'paid_use': _use_paid, 'source': 'kol報價頁'}
+            _c2.execute('UPDATE users SET free_balance=?, paid_balance=?, '
+                        'monthly_used=COALESCE(monthly_used,0)+? WHERE username=?',
+                        (_free, _paid, _need, _u))
+            _c2.execute('INSERT INTO usage (username, agent, tokens, ts) VALUES (?,?,?,?)',
+                        (_u, None, _need, time.time()))
+            _c2.execute('INSERT INTO ledger (username, delta_tokens, balance_after, reason, '
+                        'order_no, idem_key, meta, ts) VALUES (?,?,?,?,?,?,?,?)',
+                        (_u, -_need, _after, 'kol_quote_' + _act, '', _key,
+                         json.dumps(_meta, ensure_ascii=False), time.time()))
+            _c2.commit()
+    except Exception as _e:
+        try:
+            _c2.rollback()
+        except Exception:
+            pass
+        return jsonify({'success': False, 'error': 'charge_failed:' + str(_e)}), 500
+    finally:
+        _c2.close()
+
+    try:
+        _M.sync_plan(_u)
+    except Exception:
+        pass
+    return jsonify({'success': True, 'tx': _key, 'charged': _need, 'balance_after': _after,
+                    'free_use': _use_free, 'paid_use': _use_paid, 'hkd': KOL_QUOTE_HKD})
+
+
+@app.route('/api/kol_quote/refund', methods=['POST'])
+def kol_quote_refund():
+    """退回某筆 kolq 交易（4a）。原路回填：免費扣多少回免費、付費扣多少回付費。"""
+    _u = _session_member_user()
+    if not _u:
+        return jsonify({'success': False, 'error': 'login_required'}), 401
+    _M = _kol_member_mod()
+    if _M is None:
+        return jsonify({'success': False, 'error': 'member_module_unavailable',
+                        'message': '會員系統模組未就緒，請稍後再試'}), 503
+    _d = request.get_json(silent=True) or {}
+    _tx = str(_d.get('tx') or '').strip()
+    _rs = str(_d.get('reason') or 'failed').strip()[:60]
+    if not _tx.startswith('kolq:%s:' % _u):
+        return jsonify({'success': False, 'error': 'bad_tx'}), 400
+    _c = _M._connect()
+    try:
+        with _M._db_lock:
+            _row = _c.execute('SELECT id, delta_tokens, meta FROM ledger WHERE idem_key=?',
+                              (_tx,)).fetchone()
+            if not _row:
+                return jsonify({'success': False, 'error': 'not_found'}), 404
+            try:
+                _meta = json.loads(_row['meta'] or '{}') or {}
+            except Exception:
+                _meta = {}
+            if not isinstance(_meta, dict):
+                _meta = {}
+            if _meta.get('refunded'):
+                return jsonify({'success': True, 'duplicate': True, 'refunded': 0})
+            _amt = abs(int(_row['delta_tokens'] or 0))
+            _fu = int(_meta.get('free_use') or 0)
+            _pu = int(_meta.get('paid_use') or 0)
+            if _fu + _pu != _amt:
+                _fu, _pu = _amt, 0
+            _r = _c.execute('SELECT free_balance, paid_balance FROM users WHERE username=?',
+                            (_u,)).fetchone()
+            if not _r:
+                return jsonify({'success': False, 'error': 'no_user'}), 404
+            _free = int(_r['free_balance'] or 0) + _fu
+            _paid = int(_r['paid_balance'] or 0) + _pu
+            _after = _free + _paid
+            _c.execute('UPDATE users SET free_balance=?, paid_balance=?, '
+                       'monthly_used=MAX(0, COALESCE(monthly_used,0)-?) WHERE username=?',
+                       (_free, _paid, _amt, _u))
+            _meta['refunded'] = 1
+            _meta['refund_reason'] = _rs
+            _meta['refunded_at'] = time.time()
+            _c.execute('UPDATE ledger SET meta=? WHERE id=?',
+                       (json.dumps(_meta, ensure_ascii=False), _row['id']))
+            _c.execute('INSERT INTO ledger (username, delta_tokens, balance_after, reason, '
+                       'order_no, idem_key, meta, ts) VALUES (?,?,?,?,?,?,?,?)',
+                       (_u, _amt, _after, 'kol_quote_refund', '', _tx + ':refund',
+                        json.dumps({'reason': _rs, 'free_back': _fu, 'paid_back': _pu},
+                                   ensure_ascii=False), time.time()))
+            _c.commit()
+    except Exception as _e:
+        try:
+            _c.rollback()
+        except Exception:
+            pass
+        return jsonify({'success': False, 'error': 'refund_failed:' + str(_e)}), 500
+    finally:
+        _c.close()
+    return jsonify({'success': True, 'refunded': _amt, 'balance_after': _after,
+                    'free_back': _fu, 'paid_back': _pu})
+
+
+# ===== 語音計費明細 API（2026-10-25 token女）=====
+# 唯讀：只讀 core/billing 的記錄檔（單行 JSON，O_APPEND），不改任何資料庫、不觸發扣款。
+@app.route('/api/billing/audio')
+def api_billing_audio():
+    """回傳指定時點之後的語音（STT／TTS）計費明細與點數合計。
+
+    參數：since（unix 秒，預設 0）、agent（可選）、user_id（僅 admin/root 可指定他人）
+    權限：非 admin/root 一律強制只查自己；未識別身分回 403。
+    """
+    try:
+        since = float(request.args.get('since') or 0)
+    except Exception:
+        since = 0.0
+    since_adjusted = False
+    if since <= 0:
+        # 2026-10-25 token女：不允許「不限時間」查詢（會把全部歷史算進本回合）；
+        # 缺起點時一律收斂為近 15 分鐘窗。
+        since = time.time() - 900
+        since_adjusted = True
+    # 2026-10-25 token女：新增 until（收窗）。同一組 since/until 必須可重現，
+    # 否則每次查詢金額都不同，對帳無意義。
+    try:
+        until = float(request.args.get('until') or 0)
+    except Exception:
+        until = 0.0
+    until_adjusted = False
+    if until <= 0 or until > time.time() + 60:
+        until = time.time()
+        until_adjusted = True
+    if until < since:
+        return jsonify({'success': False, 'error': 'invalid_window',
+                        'detail': 'until 必須大於等於 since',
+                        'since': since, 'until': until}), 400
+    agent = (request.args.get('agent') or '').strip()
+    want_user = (request.args.get('user_id') or '').strip()
+
+    viewer = _session_member_user() or resolve_tenant_arg()
+    vlow = str(viewer or '').strip().lower()
+    # 2026-10-25 token女：特權身分未指定 user_id 時改為「全體會員彙總」，
+    # 舊行為靜默回 0 筆會讓人誤判端點壞掉（實際是待查對象為空）。
+    all_users = False
+    if vlow in _PRIVILEGED_TENANTS:
+        target_user = want_user
+        if not target_user:
+            all_users = True
+            target_user = ''
+    elif vlow:
+        target_user = viewer
+    else:
+        return jsonify({'success': False, 'error': 'forbidden'}), 403
+    if all_users:
+        scope = 'all_users'
+    elif vlow in _PRIVILEGED_TENANTS:
+        scope = 'user'
+    else:
+        scope = 'self'
+    if not target_user and not all_users:
+        return jsonify({'success': True, 'user_id': '', 'scope': scope,
+                        'since': since, 'until': until,
+                        'credits': 0.0, 'count': 0, 'items': [], 'by_resource': {}})
+
+    try:
+        log_path = os.path.join(os.path.expanduser('~/.' + str(MOKAGI_home)),
+                                '.memory', 'billing_shadow.jsonl')
+        items, by_res, total, matched = [], {}, 0.0, 0
+        if os.path.exists(log_path):
+            with open(log_path, 'r', encoding='utf-8') as f:
+                for line in f:
+                    if not line.strip():
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except Exception:
+                        continue
+                    rec_user = str(r.get('user_id') or '')
+                    if not all_users and rec_user != str(target_user):
+                        continue
+                    try:
+                        ts_val = float(r.get('ts') or 0)
+                    except Exception:
+                        continue
+                    if ts_val < since or ts_val > until:
+                        continue
+                    res = str(r.get('resource') or '')
+                    if res.startswith('llm_'):
+                        continue
+                    if agent and str(r.get('agent_name') or '') != agent:
+                        continue
+                    c = float(r.get('credits') or 0.0)
+                    matched += 1
+                    total += c
+                    by_res[res] = by_res.get(res, 0.0) + c
+                    if len(items) < 60:
+                        items.append({'ts': r.get('ts'), 'resource': res,
+                                      'user_id': rec_user,
+                                      'quantity': r.get('quantity'), 'unit': r.get('unit'),
+                                      'credits': round(c, 4), 'agent': r.get('agent_name'),
+                                      'turn_id': r.get('turn_id')})
+        # ── 本回合 LLM token（2026-10-26｜token女）──────────────────────────
+        # 用途：聊天泡泡「本回合合計」＝LLM ＋ 語音，兩邊都取真值，不混估算。
+        # 口徑：1 點 ≡ 1 token。範圍查詢走 idx_token_user（158k 行實測 <10ms）。
+        llm_tokens = 0
+        llm_tokens_estimated = True
+        try:
+            _lw = ['timestamp >= ?', 'timestamp <= ?']
+            _lp = [since, until]
+            if str(target_user):
+                _lw.append('user_id = ?'); _lp.append(str(target_user))
+            if agent:
+                _lw.append('agent_name = ?'); _lp.append(agent)
+            with closing(sqlite3.connect(DB_PATH, timeout=10)) as _lc:
+                llm_tokens = int(_lc.execute(
+                    'SELECT COALESCE(SUM(total_tokens), 0) FROM token_usage WHERE '
+                    + ' AND '.join(_lw), _lp).fetchone()[0] or 0)
+            llm_tokens_estimated = False
+        except Exception:
+            llm_tokens, llm_tokens_estimated = 0, True
+
+        return jsonify({'success': True, 'user_id': str(target_user), 'scope': scope,
+                        'since': since, 'until': until,
+                        'since_adjusted': since_adjusted, 'until_adjusted': until_adjusted,
+                        'llm_tokens': llm_tokens,
+                        'llm_tokens_estimated': llm_tokens_estimated,
+                        'window_seconds': round(until - since, 3),
+                        'credits': round(total, 4),
+                        'count': matched, 'items_count': len(items),
+                        'items_truncated': matched > len(items),
+                        'items': items,
+                        'by_resource': dict((k, round(v, 4)) for k, v in by_res.items())})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)})
+
+
 @app.route('/api/token_stats')
 def token_stats():
     agent = request.args.get('agent')
@@ -4390,8 +5377,71 @@ def token_stats():
         else:
             conv_stats = []
         
+    # ── 語音（STT／TTS）帳：billing_shadow.jsonl（2026-10-26｜token女）──
+    # 口徑：1 點 ≡ 1 token；llm_* 列由 token_usage 統計，此處一律排除以免重複計。
+    # 權限：與上方 token_usage 完全同一套 scope（非特權者的 user 已被收斂成自己）。
+    audio = {
+        "credits": 0.0, "count": 0, "by_resource": {}, "by_agent": {},
+        "unattributed_credits": 0.0, "excluded_count": 0,
+        "log_exists": False, "log_lines": 0, "skipped_by_model_filter": bool(model),
+    }
+    if not model:
+        try:
+            _ap = os.path.join(os.path.expanduser('~/.' + str(MOKAGI_home)),
+                               '.memory', 'billing_shadow.jsonl')
+            if os.path.exists(_ap):
+                audio["log_exists"] = True
+                with open(_ap, 'r', encoding='utf-8') as _af:
+                    for _aline in _af:
+                        audio["log_lines"] += 1
+                        if not _aline.strip():
+                            continue
+                        try:
+                            _ar = json.loads(_aline)
+                        except Exception:
+                            continue
+                        _res = str(_ar.get('resource') or '')
+                        if not _res:
+                            # kind=settle 摘要列／空 resource：非計費列，計數但不入帳
+                            audio["excluded_count"] += 1
+                            continue
+                        if _res.startswith('llm_'):
+                            continue
+                        _ru = str(_ar.get('user_id') or '')
+                        if user and _ru != str(user):
+                            continue
+                        if agent and str(_ar.get('agent_name') or '') != agent:
+                            continue
+                        try:
+                            _cr = float(_ar.get('credits') or 0.0)
+                            _qy = float(_ar.get('quantity') or 0.0)
+                        except Exception:
+                            continue
+                        _ag = str(_ar.get('agent_name') or '') or '(未標記)'
+                        if not _ru:
+                            audio["unattributed_credits"] += _cr
+                        audio["credits"] += _cr
+                        audio["count"] += 1
+                        audio["by_resource"][_res] = round(
+                            audio["by_resource"].get(_res, 0.0) + _cr, 4)
+                        _ab = audio["by_agent"].setdefault(
+                            _ag, {"credits": 0.0, "stt_sec": 0.0, "tts_char": 0.0, "count": 0})
+                        _ab["credits"] = round(_ab["credits"] + _cr, 4)
+                        _ab["count"] += 1
+                        if _res == 'stt_audio_sec':
+                            _ab["stt_sec"] = round(_ab["stt_sec"] + _qy, 2)
+                        elif _res == 'tts_char':
+                            _ab["tts_char"] = round(_ab["tts_char"] + _qy, 2)
+                audio["credits"] = round(audio["credits"], 4)
+                audio["unattributed_credits"] = round(audio["unattributed_credits"], 4)
+        except Exception as _ae:
+            audio["error"] = str(_ae)
+
     return {
         "total_tokens": total,
+        "audio": audio,
+        "grand_total_credits": round(total + audio.get("credits", 0.0), 4),
+
         "by_model": [dict(row) for row in by_model],
         "by_agent": [dict(row) for row in by_agent],
         "recent": [dict(row) for row in recent],
@@ -4474,9 +5524,206 @@ def get_chat_history():
                 "model": row["model"]
             })
 
+        # ── [稚|2026-10-30|回填] 歷史訊息改用帳本真數（token_usage）────────────
+        # 舊行為：前端以「(思考+回覆) 字數 ÷ 4」估算，實測曾低估 145 倍。
+        # 硬事實：token_usage.conversation_id 目前 174,665 筆全部係 NULL，
+        #         所以「用 conv_id 對帳」根本配唔到，只能靠 agent + 時窗歸戶。
+        # 口徑：chat_history.timestamp 係「回合開始」時間，故每則 assistant 的
+        #       窗口＝[本則 ts, 下一則訊息 ts)，最後一則＝[ts, now]。
+        # 安全閥：同一窗口出現多個 user_id（＝同 agent 並行其他人）就唔標真數，
+        #         寧可顯示「估算」，都唔可以將別人嘅用量算落呢條對話。
+        # 純唯讀：不改任何表、不影響扣款。
+        try:
+            _now_bf = time.time()
+            _ms_bf = sorted(messages, key=lambda x: float(x.get("timestamp") or 0))
+            _wins = []
+            for _i, _m in enumerate(_ms_bf):
+                if _m.get("role") != "assistant":
+                    continue
+                _lo = float(_m.get("timestamp") or 0)
+                _hi = float(_ms_bf[_i + 1].get("timestamp") or 0) if _i + 1 < len(_ms_bf) else _now_bf + 60.0
+                if _hi <= _lo:
+                    _hi = _lo + 1.0
+                _wins.append((_lo, _hi, _m))
+            if _wins:
+                _lo0 = min(w[0] for w in _wins)
+                _hi0 = max(w[1] for w in _wins)
+                _trows = conn.execute(
+                    "SELECT timestamp, total_tokens, user_id FROM token_usage "
+                    "WHERE agent_name = ? AND timestamp >= ? AND timestamp < ? "
+                    "ORDER BY timestamp", (agent, _lo0 - 1.0, _hi0 + 1.0)).fetchall()
+                _agg = {}
+                for _tr in _trows:
+                    _t = float(_tr[0] or 0.0)
+                    for _j, _w in enumerate(_wins):
+                        if _w[0] <= _t < _w[1]:
+                            _slot = _agg.setdefault(_j, [0, set()])
+                            _slot[0] += int(_tr[1] or 0)
+                            if _tr[2] is not None:
+                                _slot[1].add(str(_tr[2]))
+                            break
+                # 安全閥只看「可識別會員身分」；tool/system/空 屬工具代號，
+                # 同一回合必然出現，唔可以當成「有人在並行」。
+                _SENT = set(("", "tool", "system", "unknown", "none", "null",
+                             "assistant", "default", "cron", "worker", "tool_handler"))
+                _want = set(x for x in (str(tenant or "").strip(),) if x)
+                _is_admin_scope = ("admin" in _want) or (not _want)
+                for _j, _slot in _agg.items():
+                    _users = set(str(u) for u in _slot[1] if str(u).strip().lower() not in _SENT)
+                    if len(_users) > 1:
+                        if not (_want and _users.issubset(_want)):
+                            continue
+                    elif len(_users) == 1:
+                        _only = list(_users)[0]
+                        if not _is_admin_scope and _only not in _want:
+                            continue
+                    if _slot[0] > 0:
+                        _wins[_j][2]["real_tokens"] = int(_slot[0])
+        except Exception:
+            pass
+
         has_more = (offset + limit) < total
 
     return {"messages": messages, "has_more": has_more}
+
+# ★ idx|2026-10-25 23:52(HK)|ask 生成頁總覽|新增唯讀端點 /api/ask_pages（不改既有路由、不改表結構）：
+#   ① ?stats=1              → 每個 agent 的生成頁數量（/ask 歷史面板在 agent 旁顯示「· N 頁」）
+#   ② ?limit&offset[&agent] → 跨 agent 的生成頁清單（id／agent／時間／標題／字數）
+#   ③ ?id=N                 → 單頁原文（點了才取，避免一次搬全部 HTML）
+#   判定：SQL 粗篩（有圍欄或 doctype）→ Python 抽出內容後驗證（看起來像 HTML），
+#   因為長篇散文回覆也會提到圍欄，只靠 SQL 會誤判（32%）。
+#   結果快取 60 秒（1 次掃描後在記憶體分頁；主機共用，不宜每次開面板全掃）。
+#   隔離沿用 resolve_tenant_arg()，與 /api/chat_history 同口徑；跨租戶需 ?scope=all。
+_ASK_FENCE = chr(96) * 3 + 'html'
+_ASK_STOP = chr(96) * 3
+_ASK_COND = ("(content LIKE '%<!doctype html%' OR instr(content, char(96)||char(96)||char(96)||'html') > 0)")
+_ASK_TAGS = ('<html', '<body', '<head', '<div', '<style', '<svg', '<table',
+             '<canvas', '<section', '<main', '<h1', '<p>', '<span', '<button')
+_ASK_CACHE = {}
+_ASK_TTL = 60
+
+
+def _ask_page_body(raw):
+    """與前端 extractHtml() 對齊：優先取 html 圍欄，其次 doctype 起頭。"""
+    t = raw or ''
+    i = t.find(_ASK_FENCE)
+    if i >= 0:
+        s = t.find('\n', i)
+        body = t[s + 1:] if s >= 0 else t[i + len(_ASK_FENCE):]
+        e = body.find(_ASK_STOP)
+        return body[:e] if e >= 0 else body
+    m = re.search(r'<!doctype html', t, re.I)
+    return t[m.start():] if m else ''
+
+
+def _ask_page_title(body, raw):
+    m = re.search(r'<title[^>]*>([\s\S]*?)</title>', body or '', re.I)
+    t = re.sub(r'<[^>]+>', '', m.group(1)) if m else ''
+    t = re.sub(r'\s+', ' ', t).strip()
+    if not t:
+        s = re.sub(re.escape(_ASK_FENCE) + r'[\s\S]*?(' + re.escape(_ASK_STOP) + r'|$)', ' ', raw or '')
+        s = re.sub(r'<[^>]+>', ' ', s)
+        s = re.sub(r'[#*' + chr(96) + r'>_~|]+', ' ', s)
+        t = re.sub(r'\s+', ' ', s).strip()
+    if not t:
+        return '（未命名頁面）'
+    return (t[:54] + '…') if len(t) > 54 else t
+
+
+def _ask_is_page(body):
+    """真頁面應該是一段以標籤起頭的 HTML，而非散文裡夾的示例。"""
+    s = (body or '').strip()
+    if len(s) < 120 or not s.startswith('<'):
+        return False
+    low = s[:400].lower()
+    for tag in _ASK_TAGS:
+        if tag in low:
+            return True
+    return False
+
+
+def _ask_index(tenant, read_all):
+    """一次掃描後建索引（只存標題不存原文），60 秒快取。"""
+    key = (str(tenant), bool(read_all))
+    now = time.time()
+    hit = _ASK_CACHE.get(key)
+    if hit and now - hit[0] < _ASK_TTL:
+        return hit[1]
+    where = "role = 'assistant' AND " + _ASK_COND + ('' if read_all else ' AND tenant = ?')
+    args = () if read_all else (tenant,)
+    with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+        rows = conn.execute(
+            'SELECT id, agent, timestamp, content FROM chat_history WHERE '
+            + where + ' ORDER BY id DESC', args
+        ).fetchall()
+    pages = []
+    for r in rows:
+        b = _ask_page_body(r[3])
+        if not _ask_is_page(b):
+            continue
+        pages.append({'id': r[0], 'agent': r[1], 'timestamp': r[2],
+                      'title': _ask_page_title(b, r[3]), 'chars': len(b)})
+    out = {'pages': pages, 'scanned': len(rows)}
+    if len(_ASK_CACHE) > 64:
+        _ASK_CACHE.clear()
+    _ASK_CACHE[key] = (now, out)
+    return out
+
+
+@app.route('/api/ask_pages', methods=['GET'])
+def get_ask_pages():
+    tenant = resolve_tenant_arg()
+    if tenant is None:
+        return {'pages': [], 'total': 0, 'has_more': False, 'agents': []}
+    read_all = (request.args.get('scope') == 'all') and _can_read_all(tenant)
+    twhere = '' if read_all else ' AND tenant = ?'
+    targs = () if read_all else (tenant,)
+
+    _id = request.args.get('id', type=int)
+    if _id:
+        with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+            row = conn.execute(
+                "SELECT id, agent, timestamp, content FROM chat_history "
+                "WHERE id = ? AND role = 'assistant' AND " + _ASK_COND + twhere,
+                (_id,) + targs
+            ).fetchone()
+        if not row:
+            return {'error': 'not found', 'code': 'NOT_FOUND'}, 404
+        body = _ask_page_body(row[3])
+        if not _ask_is_page(body):
+            return {'error': 'not a page', 'code': 'NOT_FOUND'}, 404
+        return {'id': row[0], 'agent': row[1], 'timestamp': row[2],
+                'title': _ask_page_title(body, row[3]), 'chars': len(body),
+                'content': row[3]}
+
+
+    idx = _ask_index(tenant, read_all)
+    items = idx['pages']
+
+    if request.args.get('stats'):
+        agg = {}
+        for p in items:
+            a = agg.get(p['agent'])
+            if a:
+                a['pages'] += 1
+                if (p['timestamp'] or 0) > (a['last'] or 0):
+                    a['last'] = p['timestamp']
+            else:
+                agg[p['agent']] = {'agent': p['agent'], 'pages': 1, 'last': p['timestamp']}
+        agents = sorted(agg.values(), key=lambda x: -x['pages'])
+        return {'agents': agents, 'total': len(items)}
+
+    limit = request.args.get('limit', default=40, type=int) or 40
+    limit = max(1, min(limit, 200))
+    offset = max(0, request.args.get('offset', default=0, type=int) or 0)
+    agent = (request.args.get('agent') or '').strip()
+    if agent:
+        items = [p for p in items if p['agent'] == agent]
+    total = len(items)
+    chunk = items[offset:offset + limit]
+    return {'pages': chunk, 'total': total,
+            'has_more': (offset + len(chunk)) < total}
+
 
 @app.route('/api/chat_history', methods=['POST'])
 def post_chat_history():
@@ -5078,18 +6325,243 @@ _STATIC_ALLOWED_EXT = {
     '.mp3', '.wav', '.ogg', '.wasm',
 }
 
+# ===== /static 壓縮（gzip / br）｜idx 2026-10-23_0045(HK) =====
+# 為何：main.js 466KB、style.css 81KB、index.html 31KB，文字類佔 /static 傳輸量九成以上。
+# 取捨：只壓白名單文字類副檔名；圖片／影片／字型／wasm 仍走 send_from_directory（保留 Range 分段與原生條件請求）。
+#       壓縮結果存記憶體 LRU（32MB 上限，鍵含 mtime_ns）→ 檔案一改即失效，不會供應舊內容。
+#       伺服器不支援該編碼（無 Accept-Encoding）時，自動回原始檔案，行為與改動前一致。
+_COMP_EXT = {'.js', '.css', '.html', '.htm', '.json', '.svg', '.txt', '.md', '.map', '.xml', '.csv'}
+_COMP_MIN = 1024
+_COMP_STORE = {}
+_COMP_STORE_BYTES = [0]
+_COMP_STORE_MAX = 32 * 1024 * 1024
+_COMP_LOCK = threading.Lock()
+try:
+    import brotli as _brotli
+except Exception:
+    _brotli = None
+try:
+    import gzip as _gzip_mod
+except Exception:
+    _gzip_mod = None
+import email.utils as _email_utils
+
+
+def _comp_encoding():
+    """依 Accept-Encoding 選編碼；q=0 視為明確拒絕（否則會送出對方不收的編碼）。"""
+    ae = (request.headers.get('Accept-Encoding') or '').lower().replace(' ', '')
+    def _ok(tok):
+        return tok in ae and (tok + ';q=0') not in ae
+    if _brotli is not None and _ok('br'):
+        return 'br'
+    if _gzip_mod is not None and _ok('gzip'):
+        return 'gzip'
+    return ''
+
+
+def _comp_body(full, st, enc):
+    """取得（並快取）壓縮後位元組；壓不小就回 None，交由原流程供應原始檔。"""
+    key = (full, st.st_mtime_ns, st.st_size, enc)
+    with _COMP_LOCK:
+        hit = _COMP_STORE.get(key)
+        if hit is not None:
+            _COMP_STORE.pop(key)
+            _COMP_STORE[key] = hit
+            return hit
+    with open(full, 'rb') as f:
+        raw = f.read()
+    if enc == 'br':
+        out = _brotli.compress(raw, quality=5)
+    elif enc == 'gzip':
+        out = _gzip_mod.compress(raw, 6)
+    else:
+        out = raw
+    if enc and len(out) >= len(raw):
+        return None
+    with _COMP_LOCK:
+        if key not in _COMP_STORE:
+            _COMP_STORE[key] = out
+            _COMP_STORE_BYTES[0] += len(out)
+            while _COMP_STORE_BYTES[0] > _COMP_STORE_MAX and len(_COMP_STORE) > 1:
+                _old = next(iter(_COMP_STORE))
+                _COMP_STORE_BYTES[0] -= len(_COMP_STORE.pop(_old))
+    return out
+
+
+def _static_compressed_response(filename):
+    """文字類靜態檔的壓縮回應；不符合條件回 None（走原 send_from_directory）。"""
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in _COMP_EXT:
+        return None
+    if request.method == 'HEAD':
+        return None
+    root = os.path.abspath(static_dir)
+    full = os.path.abspath(os.path.join(root, filename))
+    if not full.startswith(root + os.sep):
+        return None
+    try:
+        st = os.stat(full)
+    except OSError:
+        return None
+    if not os.path.isfile(full) or st.st_size < _COMP_MIN:
+        return None
+    enc = _comp_encoding()
+    etag = '"s-%x-%x-%s"' % (int(st.st_mtime), st.st_size, enc or 'raw')
+    hdrs = {'ETag': etag, 'Last-Modified': _rpt_httpdate(st.st_mtime),
+            'Cache-Control': 'no-cache', 'Vary': 'Accept-Encoding'}
+    _inm = (request.headers.get('If-None-Match') or '').strip()
+    if _inm:
+        if _inm == etag:
+            return Response(status=304, headers=hdrs)
+    else:
+        _ims = (request.headers.get('If-Modified-Since') or '').strip()
+        if _ims:
+            try:
+                if int(st.st_mtime) <= int(_email_utils.parsedate_to_datetime(_ims).timestamp()):
+                    return Response(status=304, headers=hdrs)
+            except Exception:
+                pass
+    try:
+        body = _comp_body(full, st, enc)
+    except Exception as _e:
+        print(f'[static-gzip] 壓縮失敗，回原始檔: {filename} ({_e})')
+        return None
+    if body is None:
+        return None
+    ctype = mimetypes.guess_type(full)[0] or 'application/octet-stream'
+    if ctype.startswith('text/') or ctype in ('application/javascript', 'application/json',
+                                              'application/xml', 'image/svg+xml'):
+        ctype += '; charset=utf-8'
+    resp = Response(body, status=200, content_type=ctype)
+    for _k, _v in hdrs.items():
+        resp.headers[_k] = _v
+    if enc:
+        resp.headers['Content-Encoding'] = enc
+    resp.headers['Content-Length'] = str(len(body))
+    return resp
+
+
+# ===== 私密語音：每位會員一間獨立房間（2026-10-25 by 衍）=====
+# 為何：tts 工具原本把「所有會員」的語音混在 html/static/tts，nginx 又直出該目錄，
+#       結果任何人（含完全未登入）只要拿到檔名就能下載收聽別人的語音。
+# 現在：檔案落在 html/tts_private/<sha1(身分)[:16]>/（不在 static、nginx 摸不到），
+#       只有「身分雜湊對得上」的本人才能取；admin 例外。
+_TTS_KEY_RE = re.compile(r'^[0-9a-f]{16}$')
+_TTS_FILE_RE = re.compile(r'^tts_[0-9a-f]{32}\.mp3$')
+
+
+def _tts_anon_tenants():
+    """未登入訪客的 TTS 身分候選（只認 mok_anon 的簽章 cookie）。
+    2026-10-25（衍）：實測生成端記的訪客身分是 guest:<sid>
+    （sha1('guest:'+sid)[:16] == 房間名），故以此反推；驗簽失敗回空 → 上層照舊 401。
+    """
+    try:
+        _cb = (globals().get('mok_anon') or {}).get('sid_from_cookie')
+        sid = _cb() if callable(_cb) else None
+    except Exception:
+        sid = None
+    return ('guest:' + sid, 'web_guest_' + sid) if sid else ()
+
+
+@app.route('/tts/<owner_key>/<ftts>')
+def private_tts(owner_key, ftts):
+    if not _TTS_KEY_RE.match(owner_key or '') or not _TTS_FILE_RE.match(ftts or ''):
+        return jsonify({'success': False, 'error': 'not found'}), 404
+    import hashlib
+    # 可自證的身分：已登入會員 → session；未登入訪客 → mok_anon cookie 的簽章 sid
+    tenant = resolve_tenant_arg()
+    cands = (tenant,) if tenant else _tts_anon_tenants()
+    if not cands:
+        return jsonify({'success': False, 'error': 'unauthorized: 請先登入會員'}), 401
+    if not _is_privileged_session():
+        _h = [hashlib.sha1(str(c).encode('utf-8')).hexdigest()[:16] for c in cands]
+        if owner_key not in _h:
+            return jsonify({'success': False, 'error': 'forbidden: 不是你的語音'}), 403
+    d = os.path.expanduser(f'~/.{MOKAGI_home}/html/tts_private/{owner_key}')
+    resp = send_from_directory(d, ftts, mimetype='audio/mpeg', conditional=True)
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+# ═══ 帳單快照：只回傳本人（2026-10-29｜會計女）════════════════════
+_BILLING_SALT = 'mokagi-billing-v1'
+# 2026-10-29（會計女）：快照存放位置移出 html/static（web 可直出區；該目錄 755 本機可讀）
+#   → ~/.mok/.memory/billing（drwx------ ubuntu，非 web 可達）。
+_BILLING_SNAP_DIR = os.path.expanduser('~/.mok/.memory/billing')
+
+
+def _billing_pot_key(u):
+    """與 生成月結快照.py 的 key_of() 同一演算法（DJB2）；檔名推導只在伺服器端發生。"""
+    _h = 5381
+    for _ch in (_BILLING_SALT + '|' + str(u)):
+        _h = ((_h << 5) + _h + ord(_ch)) & 0xFFFFFFFF
+    return 'b%08x' % _h
+
+
+@app.route('/api/billing/snapshot')
+def api_billing_snapshot():
+    """回傳呼叫者本人的月結快照（單檔）。
+    未登入 → 401；要求他人 → 403（admin/root 例外）；無快照 → 404。
+    前端不再需要（亦不應該）自行推算別人的檔名。"""
+    _me = _session_member_user()
+    if not _me:
+        return jsonify({'success': False, 'error': 'unauthorized: 請先登入會員'}), 401
+    _want = (request.args.get('user') or '').strip() or _me
+    if _want != _me and not _is_privileged_session():
+        return jsonify({'success': False, 'error': 'forbidden: 不是你的帳單'}), 403
+    _fname = _billing_pot_key(_want) + '.json'
+    # 新位置優先；舊 static/billing 僅作過渡期回讀（舊目錄回收後此路徑自然失效，不需再改碼）
+    _cands = [os.path.join(_BILLING_SNAP_DIR, _fname),
+              os.path.join(static_dir, 'billing', _fname)]
+    _bdoc = None
+    for _bp in _cands:
+        try:
+            with open(_bp, encoding='utf-8') as _bf:
+                _bdoc = json.load(_bf)
+            break
+        except FileNotFoundError:
+            continue
+        except Exception as _be:
+            return jsonify({'success': False, 'error': str(_be)}), 500
+    if _bdoc is None:
+        return jsonify({'success': False, 'error': 'snapshot not found'}), 404
+    _bresp = jsonify(_bdoc)
+    _bresp.headers['Cache-Control'] = 'private, no-store'
+    return _bresp
+
+
 @app.before_request
 def handle_static():
     if request.path.startswith('/static/'):
         filename = request.path[8:]  # 去掉 '/static/'
+        # 2026-10-25（衍）：私人語音一律不從 /static 出（改走 /tts/<key>/<file> 驗身分）
+        if filename.startswith('tts/') or filename.startswith('tts_private/'):
+            return jsonify({'success': False, 'error': 'not found'}), 404
+        # 2026-10-29（會計女）：帳單快照一律不從 /static 出（改走 /api/billing/snapshot 驗身分）
+        #   原因：檔名＝DJB2(salt|用戶名)，任何人可推算；static 只能驗「有無登入」，不能驗「是不是本人」。
+        if filename.startswith('billing/'):
+            return jsonify({'success': False, 'error': 'not found'}), 404
         # admin-only：noVNC 桌面靜態頁（/static/novnc/*）僅限 admin（2026-09-23 by 凜）
         if filename.startswith('novnc/') and not _is_privileged_session():
             return jsonify({'success': False, 'error': 'forbidden: admin only'}), 403
         # 白名單管制（2026-10-03）：非白名單副檔名一律 404，static 不再當雜物櫃
         _ext = os.path.splitext(filename)[1].lower()
+        # 2026-10-23 稚：文件類預設需登入（堵「把含私隱的報告複製進 static 就對外可讀」）
+        if _ext in _STATIC_DOC_EXT and not _is_public_static_doc(filename) and not _is_privileged_session():
+            return jsonify({'success': False, 'error': 'forbidden: login required for this document'}), 403
         if _ext not in _STATIC_ALLOWED_EXT:
+            # idx|2026-10-21 11:35(HK)|主人回報「/static/pub/<slug> 只出一段文字」|目錄網址本身無副檔名，
+            #   被白名單判 404。目錄若含 index.html 就地供應（等同 Apache DirectoryIndex），其餘照舊拒絕。
+            _dir_index = os.path.join(filename.rstrip('/'), 'index.html')
+            if not _ext and os.path.isfile(os.path.join(static_dir, _dir_index)):
+                # 2026-10-23 稚：目錄首頁同樣受文件類守門，避免 /static/x/ 繞過
+                if not _is_public_static_doc(_dir_index) and not _is_privileged_session():
+                    return jsonify({'success': False, 'error': 'forbidden: login required for this document'}), 403
+                _r = _static_compressed_response(_dir_index)   # idx|2026-10-23_0045(HK) 文字類壓縮
+                return _r if _r is not None else send_from_directory(static_dir, _dir_index)
             return jsonify({'success': False, 'error': 'forbidden: static file type not allowed'}), 404
-        return send_from_directory(static_dir, filename)
+        _r = _static_compressed_response(filename)   # idx|2026-10-23_0045(HK) 文字類壓縮；二進位／Range 仍走原路
+        return _r if _r is not None else send_from_directory(static_dir, filename)
 
 
 @app.route('/webTools/gpu_status_snapshot.json')
@@ -5107,7 +6579,7 @@ def gpu_status_snapshot():
 
 # ===== admin-only 管制（2026-09-23 by 凜）：緊急重啟 / 進化 / admin 桌面 / 備份 =====
 # 2026-10-14 indexPage：新增 /api/admin/ 前綴，admin 專用 API 命名空間在 before_request 就先擋非 admin
-_ADMIN_ONLY_PREFIXES = ('/api/admin/', '/api/backup/', '/webTools/admin.html', '/skill/進化/','/webTools/novnc','/api/pm2panel/','/api/dream/')
+_ADMIN_ONLY_PREFIXES = ('/api/admin/', '/api/backup/', '/webTools/admin.html', '/skill/進化/','/webTools/novnc','/api/pm2panel/','/api/dream/', '/api/repair/', '/api/system/', '/api/clear_all_jobs')
 
 
 def _is_privileged_session():
@@ -5121,16 +6593,79 @@ def _is_privileged_session():
     return False
 
 
+# idx|主人要求「全部頁面目錄」只限 admin 見到，而且不能只藏連結（會員知道網址仍可直取）|
+#     新增外部前綴檔 admin_only_paths.json：日後加一頁只需改 JSON，不必改碼重啟；
+#     讀取失敗一律回退上一版／空值，維持既有行為，不影響其他頁面|20261022_013800(HK)
+_ADMIN_ONLY_EXTRA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'admin_only_paths.json')
+_ADMIN_ONLY_EXTRA_CACHE = {'t': -1, 'v': ()}
+_ADMIN_ONLY_403_HTML = (
+    '<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">'
+    '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    '<title>403 僅限管理員</title></head>'
+    '<body style="margin:0;display:flex;align-items:center;justify-content:center;height:100vh;'
+    'background:#14161a;color:#e6e6e6;font-family:system-ui,sans-serif">'
+    '<div style="text-align:center"><div style="font-size:44px">\U0001F512</div>'
+    '<h2 style="font-weight:600;margin:12px 0 6px">此頁僅限管理員開啟</h2>'
+    '<p style="color:#8b93a1;font-size:14px;margin:0">如需存取，請聯絡站方。</p></div>'
+    '</body></html>')
+
+
+def _admin_only_extra():
+    """外部 admin-only 前綴（mtime 快取）；任何異常 → 回退上一版／空，不影響既有 guard。"""
+    try:
+        _st = os.stat(_ADMIN_ONLY_EXTRA_FILE)
+        if _st.st_mtime_ns == _ADMIN_ONLY_EXTRA_CACHE['t']:
+            return _ADMIN_ONLY_EXTRA_CACHE['v']
+        with open(_ADMIN_ONLY_EXTRA_FILE, 'r', encoding='utf-8') as _f:
+            _j = json.load(_f)
+        _v = tuple(str(_x).strip() for _x in ((_j or {}).get('prefixes') or []) if str(_x).strip())
+        _ADMIN_ONLY_EXTRA_CACHE['t'] = _st.st_mtime_ns
+        _ADMIN_ONLY_EXTRA_CACHE['v'] = _v
+        return _v
+    except Exception:
+        return _ADMIN_ONLY_EXTRA_CACHE['v'] or ()
+
+
 @app.before_request
 def _admin_only_guard():
     if request.method == 'OPTIONS':
         return None
     p = request.path or ''
-    if not (p == '/backup' or p.startswith(_ADMIN_ONLY_PREFIXES)):
+    _ext = _admin_only_extra()
+    _hit_ext = p.startswith(_ext) if _ext else False
+    if not (_hit_ext or p == '/backup' or p.startswith(_ADMIN_ONLY_PREFIXES)):
         return None
     if _is_privileged_session():
         return None
+    if _hit_ext and not p.startswith('/api/'):
+        return Response(_ADMIN_ONLY_403_HTML, status=403, mimetype='text/html')
     return jsonify({'success': False, 'error': 'forbidden: admin only'}), 403
+
+
+# ===== 2026-10-21（github官）後門掃描後續：匿名可達面收斂 =====
+# 實測背景：匿名可直取 /api/system/{top,cpu,meminfo}、/api/env_files（agent 名冊）、
+#          以及 /api/repair/exec（無身分檢查的 shell 執行）。
+# 原則：不改已登入會員與 admin 的既有行為，只擋匿名。
+_LOGIN_REQUIRED_PREFIXES = (
+    '/api/models', '/api/current_model', '/api/heart/status', '/api/wa_auto_status',
+    '/api/save_file', '/api/create_file', '/api/create_folder',
+    # 2026-10-22 凜：回退 10-21 匿名收斂誤擋。upload_image/text/audio 屬「暫存上傳」（20MB 上限＋檔名消毒＋60 分鐘清理），原設計允許匿名；10-03 ＡＰＩ權限閘的 AUTH_ONLY_API 亦不含此三端點。
+    '/api/set_env', '/api/set_model',
+    '/api/create_agent', '/api/agent_voice',
+)
+
+
+@app.before_request
+def _anon_login_guard():
+    # 匿名（無登入 session）不得觸及情報類／寫入類端點；登入會員不受影響。
+    if request.method == 'OPTIONS':
+        return None
+    _p = request.path or ''
+    if not _p.startswith(_LOGIN_REQUIRED_PREFIXES):
+        return None
+    if _session_member_user():
+        return None
+    return jsonify({'success': False, 'error': 'forbidden: login required'}), 403
 
 
 @app.route('/api/whoami')
@@ -5220,7 +6755,6 @@ def public_track():
     except Exception as e:
         return jsonify({'error': 'track proxy failed: %s' % e}), 502
 
-# ---------- 會議模式持久化（P0：任務/輸出保存，2026-09-27 by 春）----------
 # 全站追蹤 collector 掛載（蹤 2026-10-06；載入失敗不影響本站）
 try:
     sys.path.insert(0, '/home/ubuntu/.mok/agent/蹤/jobs/2026-10-06/tracking_system')
@@ -5229,37 +6763,21 @@ try:
 except Exception as _track_err:
     print('mok tracker routes not loaded:', _track_err)
 
-_MEETING_DIR = os.path.join(BASE_DIR, '會議模式')
-_MEETING_STATE = os.path.join(_MEETING_DIR, 'state.json')
+# ===== 會議記錄雲端同步（2026-11-15 春）會議模式v2：會員跨裝置睇返舊會議 =====
+# 只新增 /api/meeting2/*；身分沿用 mok_web 的 session（resolve_tenant），不自行判斷。
+# 失敗只印一行，絕不影響主服務。
+try:
+    import sys as _mc_sys, os as _mc_os
+    _mc_dir = _mc_os.path.join(_mc_os.path.dirname(_mc_os.path.abspath(__file__)), 'mok_web', '會議雲端_20261115')
+    if _mc_os.path.isdir(_mc_dir) and _mc_dir not in _mc_sys.path:
+        _mc_sys.path.insert(0, _mc_dir)
+    import meeting_cloud as _meeting_cloud
+    _meeting_cloud.register_routes(app, resolve_tenant_fn=lambda d=None: resolve_tenant(d))
+except Exception as _mc_e:
+    print('[會議雲端] 載入失敗（不影響主服務）:', _mc_e)
 
-
-@app.route('/api/meeting/save', methods=['POST', 'OPTIONS'])
-def meeting_save():
-    if request.method == 'OPTIONS':
-        return ('', 204)
-    try:
-        payload = request.get_json(force=True, silent=True)
-        if not isinstance(payload, dict):
-            return jsonify({'success': False, 'error': 'invalid payload'}), 400
-        os.makedirs(_MEETING_DIR, exist_ok=True)
-        tmp = _MEETING_STATE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, _MEETING_STATE)
-        return jsonify({'success': True, 'saved': len(payload.get('tasks') or []), 'ts': payload.get('ts')})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
-
-
-@app.route('/api/meeting/load', methods=['GET'])
-def meeting_load():
-    try:
-        if os.path.isfile(_MEETING_STATE):
-            with open(_MEETING_STATE, encoding='utf-8') as f:
-                return jsonify({'success': True, 'state': json.load(f)})
-        return jsonify({'success': True, 'state': None})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+# 2026-10-20 稚：舊會議模式已廢棄（改用 會議模式v2，純 localStorage），
+# 故此處的 /api/meeting/save 與 /api/meeting/load 已移除，不再自動重建舊目錄。
 
 
 # ---------- 動態頁面路由（自動匹配 templates 下的 .html）----------
@@ -5345,6 +6863,80 @@ def get_pending_tasks():
 
 
 
+# ===== Q1：OAuth 授權完成 → 回送通知到對話（2026-11-18 mokagi說明）=====
+# 背景：授權回呼由 skill/授權email/callback_server.py（獨立進程 :8896）處理，
+#       完成後只在瀏覽器頁面顯示結果，對話內收不到任何東西，用戶要自己再問一次。
+# 安全：只准本機 127.0.0.1 ＋ 共享 token（~/.mok/.internal_token, 600）。
+#       缺任一項即 403 —— 否則任何網站都能向別人對話注入訊息。
+# 行為：有活躍 SSE session → 即時注入事件；否則只寫 chat_history，下次開頁見到。
+_INTERNAL_TOKEN_PATH = os.path.expanduser("~/.mok/.internal_token")
+
+
+def _internal_token():
+    """讀共享 token；不存在則建立（600）。純本機檔案，不出網絡。"""
+    try:
+        if os.path.isfile(_INTERNAL_TOKEN_PATH):
+            with open(_INTERNAL_TOKEN_PATH, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        tok = secrets.token_hex(32)
+        fd = os.open(_INTERNAL_TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok)
+        return tok
+    except Exception:
+        return ""
+
+
+@app.route("/api/internal/oauth_notify", methods=["POST"])
+def api_internal_oauth_notify():
+    """授權完成通知（僅限本機）。body：{tenant, agent, text}"""
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return {"ok": False, "error": "forbidden"}, 403
+    want = _internal_token()
+    got = request.headers.get("X-Mok-Internal", "")
+    if not want or not got or not secrets.compare_digest(got, want):
+        return {"ok": False, "error": "bad_token"}, 403
+
+    body = request.get_json(silent=True) or {}
+    tenant = str(body.get("tenant") or "").strip()
+    agent = str(body.get("agent") or "").strip()
+    text = str(body.get("text") or "").strip()
+    if not tenant or not agent or not text:
+        return {"ok": False, "error": "missing_params"}, 400
+
+    live = 0
+    try:
+        with _sse_lock:
+            for sid, ag in list(_sse_agents.items()):
+                if ag != agent or _sse_users.get(sid) != tenant:
+                    continue
+                if _sse_done.get(sid, False):
+                    continue
+                buf = _sse_buffers.setdefault(sid, [])
+                ev = {"type": "reply", "content": text, "_idx": len(buf)}
+                buf.append(ev)
+                try:
+                    socketio.emit("chat_stream", ev, room=sid, namespace="/")
+                except Exception as _ee:
+                    print("[oauth_notify] emit failed: %s" % _ee)
+                live += 1
+    except Exception as e:
+        print("[oauth_notify] inject failed: %s" % e)
+
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+            conn.execute(
+                "INSERT INTO chat_history (agent, role, content, think_content, timestamp, tenant) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (agent, "assistant", text, "", time.time(), tenant))
+            conn.commit()
+    except Exception as e:
+        print("[oauth_notify] db failed: %s" % e)
+        return {"ok": False, "error": "db_failed", "live": live}, 500
+
+    return {"ok": True, "live": live}
+
+
 # ===== 前端效能優化：靜態資源快取 & 壓縮 =====
 import gzip, io
 
@@ -5393,6 +6985,9 @@ def _inject_asset_versions(html):
 @app.after_request
 def inject_asset_version(response):
     """方案二：HTML 回應自動注入檔案時間戳版本號（註冊在 add_static_cache 之前，確保先注入後 gzip）"""
+    # idx|2026-10-23_0045(HK)：已壓縮（Content-Encoding）的回應不可再當文字改寫，否則會弄壞位元組
+    if response.headers.get('Content-Encoding'):
+        return response
     if response.content_type and "text/html" in response.content_type and not request.path.startswith("/api/"):
         try:
             data = response.get_data(as_text=True)
@@ -5629,6 +7224,140 @@ def search_all_conversations():
     results = results[:limit]
 
     return {"query": q, "total": len(results), "results": results}
+
+
+# ========== 👍 主人真值訊號（2026-11-08 05:52:00 HKT · idx） ==========
+# 為甚麼要有這一段：聊天頁 footer 的 👍 原本只把圖示閃一下、不留任何紀錄。
+# 這裡把它接成「主人對該回合的判斷」——整個系統目前唯一的人工真值來源。
+# 三件事共用同一筆資料：① 滿意度×成本（每元滿意度）② 黃金範例庫 ③ 改動後的回歸基準。
+# 邊界：只讀寫「自己 tenant」的對話；前端送來的文字一概不採信，原文一律由 DB 取。
+_FEEDBACK_MOD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mok_web", "回饋_20261108")  # idx|修 ~.mok 拼字缺斜線令載入失敗(503)|改用本檔目錄推導，不依賴 MOKAGI_home|20261109 1749 HK
+try:
+    if _FEEDBACK_MOD_DIR not in sys.path:
+        sys.path.insert(0, _FEEDBACK_MOD_DIR)
+    import feedback_store as _fb_store
+except Exception as _fb_err:
+    _fb_store = None
+    print(f"[feedback] 儲存層載入失敗（端點回 503，其餘功能不受影響）: {_fb_err}")
+
+
+def _fb_fetch_turn(conv_id, tenant, msg_id):
+    """取該回合的提問／回覆原文與用量。以 DB 為準，查不到就留空；任何異常都不拋出。
+
+    為甚麼不是「只認 conv_id」：實測現行對話的 chat_history.conv_id 是 NULL
+    （例如 id 27546/27547 這對），前端只會退回用 msg.id 當錨點。
+    所以次序是 ① 先按 msg_id 精準定位 → ② 再按 conv_id 找回整個回合。
+    兩條路都必須通過 tenant 過濾，否則等於開了跨會員讀取後門。
+    """
+    out = {"found": False, "question": "", "answer": "", "agent": "", "model": "",
+           "total_tokens": None, "msg_ts": None}
+    read_all = _can_read_all(tenant)
+    tfilter = "" if read_all else " AND tenant = ?"
+    targs = [] if read_all else [tenant]
+    COLS = "SELECT id, agent, role, content, model, timestamp FROM chat_history WHERE "
+    try:
+        with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+            conn.row_factory = sqlite3.Row
+            target = None
+            # ① 精準錨點：msg_id 本身（前端在 conv_id 缺值時就送 msg.id）
+            if str(msg_id).isdigit():
+                target = conn.execute(COLS + "id = ?" + tfilter, [int(msg_id)] + targs).fetchone()
+            # ② 回合錨點：conv_id → 取該回合最後一則 assistant
+            if target is None and conv_id:
+                rows = conn.execute(
+                    COLS + "CAST(conv_id AS TEXT) = ?" + tfilter + " ORDER BY id ASC",
+                    [str(conv_id)] + targs).fetchall()
+                if rows:
+                    out["found"] = True
+                    for r in rows:
+                        if (r["role"] or "") == "assistant":
+                            target = r
+                    if target is None:
+                        target = rows[-1]
+                    for r in rows:
+                        if r["id"] < target["id"] and (r["role"] or "") == "user":
+                            out["question"] = r["content"] or ""
+            if target is not None:
+                out["found"] = True
+                out["answer"] = target["content"] or ""
+                out["agent"] = target["agent"] or ""
+                out["model"] = target["model"] or ""
+                out["msg_ts"] = target["timestamp"]
+                if not out["question"]:
+                    # 用同一 agent 往回找最近一則 user，避免串到別的侍女／別的會員
+                    prev = conn.execute(
+                        COLS + "id < ? AND agent = ? AND role = 'user'" + tfilter +
+                        " ORDER BY id DESC LIMIT 1",
+                        [target["id"], target["agent"]] + targs).fetchone()
+                    if prev is not None:
+                        out["question"] = prev["content"] or ""
+        # 用量：有帳本就取真數，沒有就留 None（不估算、不造假）
+        try:
+            if conv_id:
+                with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
+                    q = "SELECT SUM(total_tokens) FROM token_usage WHERE CAST(conversation_id AS TEXT) = ?"
+                    a2 = [str(conv_id)]
+                    if not read_all:
+                        q += " AND user_id = ?"
+                        a2.append(tenant)
+                    val = conn.execute(q, a2).fetchone()[0]
+                    out["total_tokens"] = int(val) if val else None
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[feedback] 讀取回合失敗 conv={conv_id} msg={msg_id}: {e}")
+    return out
+
+
+@app.route("/api/feedback/set", methods=["POST"])
+def feedback_set():
+    """設定（非盲切）某回合的判斷：1=👍 / -1=👎 / 0=取消。
+
+    刻意做成「設定」而非「切換」：雙擊或重送時，結果仍然是同一個狀態，
+    不會因為兩次 toggle 把主人的判斷抵銷掉。
+    """
+    data = request.get_json(silent=True) or {}
+    tenant = resolve_tenant(data)
+    if tenant is None:
+        return {"success": False, "error": "unauthorized: 請先登入會員（/login）", "code": "UNAUTHORIZED"}, 401
+    if _fb_store is None:
+        return {"success": False, "error": "回饋儲存層未載入（請看 mok_web 日誌）"}, 503
+
+    conv_id = str(data.get("conv_id") or "").strip()
+    if not conv_id or conv_id == "?":
+        return {"success": False, "error": "缺少 conv_id"}, 400
+
+    verdict = _fb_store.normalize_verdict(data.get("verdict"))
+    msg_id = str(data.get("msg_id") or "").strip()
+    turn = _fb_fetch_turn(conv_id, tenant, msg_id)
+    if not turn["found"]:
+        # 查不到＝不是自己的對話，或 conv_id 有誤；兩者一律 404，不洩露存在性
+        return {"success": False, "error": "找不到該對話（或無權限）"}, 404
+
+    result = _fb_store.record_event(
+        conv_id=conv_id, verdict=verdict, tenant=tenant, msg_id=msg_id,
+        agent=turn["agent"], model=turn["model"],
+        question=turn["question"], answer=turn["answer"],
+        reason=data.get("reason") or "", total_tokens=turn["total_tokens"],
+        msg_ts=turn["msg_ts"],
+    )
+    if not result["ok"]:
+        return {"success": False, "error": "回饋寫入失敗（請檢查磁碟空間／權限）"}, 500
+    return {"success": True, "conv_id": conv_id, "verdict": verdict, "ts": result["event"]["ts"]}
+
+
+@app.route("/api/feedback/states", methods=["GET"])
+def feedback_states():
+    """批次取狀態（重新載入頁面後仍顯示已讚／已反對）。最多 200 條。"""
+    tenant = resolve_tenant_arg()
+    if tenant is None:
+        return {"success": False, "error": "unauthorized: 請先登入會員（/login）", "code": "UNAUTHORIZED"}, 401
+    if _fb_store is None:
+        return {"success": False, "error": "回饋儲存層未載入（請看 mok_web 日誌）"}, 503
+    raw = request.args.get("conv_ids", "") or ""
+    ids = [x.strip() for x in raw.split(",") if x.strip()][:200]
+    states = _fb_store.latest_states(ids, tenant=None if _can_read_all(tenant) else tenant)
+    return {"success": True, "states": states}
 
 
 # ========== 📑 書籤 API ==========
@@ -5899,6 +7628,108 @@ try:
     print("[shortdrama] 操作台已掛載 http://<host>/shortdrama/")
 except Exception as _e:
     print("[shortdrama] 掛載失敗（不影響主服務）:", _e)
+
+# ===== [稚|2026-11-17] 殭屍 SSE 會話回收 =====
+# 病根：_sse_done 只在背景 worker 正常收尾時設 True。一旦該輪卡死／thread 死掉／
+#       被強制中斷，session 就永遠「進行中」→ /api/chat/active 回舊會話（刷新回到舊狀態）、
+#       /api/env_files 報 is_running=true（永久「工作中」）、插話端點永遠回「已排隊」
+#       → 插話入佇列後冇人 call_llm，10 分鐘 TTL 到期靜靜蒸發（2026-11-17 影事故）。
+# 療法：連續 N 秒（預設 900）緩衝區無任何新增事件，即判定為殭屍並回收。
+def _install_stale_session_reaper():
+    try:
+        if os.environ.get('MOK_STALE_REAPER', '1') == '0':
+            print('[reaper] 已停用（MOK_STALE_REAPER=0）')
+            return
+    except Exception:
+        pass
+    try:
+        _stale_sec = int(os.environ.get('MOK_STALE_SEC', '3600'))
+    except Exception:
+        _stale_sec = 3600
+    _last_len = {}
+    _last_change = {}
+    _wait_since = {}   # [稚|2026-11-17] agent -> 首次發現「冇任何活躍會話但仍標工作中」的時間
+
+    def _loop():
+        while True:
+            time.sleep(30)
+            try:
+                now = time.time()
+                dead = []
+                with _sse_lock:
+                    for _sid, _ag in list(_sse_agents.items()):
+                        if _sse_done.get(_sid, False):
+                            _last_len.pop(_sid, None)
+                            _last_change.pop(_sid, None)
+                            continue
+                        _n = len(_sse_buffers.get(_sid) or [])
+                        if _last_len.get(_sid) != _n:
+                            _last_len[_sid] = _n
+                            _last_change[_sid] = now
+                            continue
+                        if (now - _last_change.get(_sid, now)) < _stale_sec:
+                            continue
+                        dead.append((_sid, _ag))
+                    for _sid, _ag in dead:
+                        _sse_done[_sid] = True
+                        try:
+                            _b = _sse_buffers.get(_sid)
+                            if _b is not None:
+                                # [稚|2026-11-17] 先講清楚：若後端仍在跑，前端不應顯示「已完成」誤導用戶
+                                if _ag in _running_agents:
+                                    _b.append({'type': 'think', 'agent': _ag,
+                                               'content': '⚠️ 已長時間無新輸出（%ds），停止追蹤；後端可能仍在執行，請待回覆沉澱後重新整理。' % _stale_sec})
+                                _b.append({'type': 'done', 'agent': _ag, 'stale_reaped': True})
+                        except Exception:
+                            pass
+                        _still = any(a == _ag and not _sse_done.get(s, False) for s, a in _sse_agents.items())
+                        if not _still:
+                            _running_agents.discard(_ag)
+                        _last_len.pop(_sid, None)
+                        _last_change.pop(_sid, None)
+                        print('[reaper] 回收殭屍會話 session=%s agent=%s（%ds 無新事件）' % (_sid, _ag, _stale_sec))
+                for _sid, _ag in dead:
+                    try:
+                        _schedule_sse_cleanup(_sid, delay_sec=60)
+                    except Exception:
+                        pass
+                # (b) 對帳：_running_agents 有殘留、但根本無任何活躍會話 → 解除「永久工作中」
+                #     留 120 秒寬限，避開「add 之後、session 註冊之前」的正常空窗。
+                try:
+                    _now2 = time.time()
+                    # [稚|2026-11-17] 寬限由 120 秒放寬至 900 秒：長任務（出片／剪片）期間不應被誤解除燈號
+                    try:
+                        _grace = int(os.environ.get('MOK_RUNNING_GRACE', '900'))
+                    except Exception:
+                        _grace = 900
+                    with _sse_lock:
+                        _live = set(a for s, a in _sse_agents.items() if not _sse_done.get(s, False))
+                    for _ag in list(_running_agents):
+                        if _ag in _live:
+                            _wait_since.pop(_ag, None)
+                            continue
+                        _t0 = _wait_since.get(_ag)
+                        if _t0 is None:
+                            _wait_since[_ag] = _now2
+                            continue
+                        if (_now2 - _t0) < _grace:
+                            continue
+                        _running_agents.discard(_ag)
+                        _wait_since.pop(_ag, None)
+                        print("[reaper] 解除殘留工作中 agent=%s（%ds 無任何活躍會話）"
+                              % (_ag, int(_now2 - _t0)))
+                except Exception:
+                    pass
+            except Exception as _e:
+                print('[reaper] 例外（不影響主服務）：%s' % _e)
+
+    threading.Thread(target=_loop, daemon=True, name='stale-session-reaper').start()
+    print('[reaper] 已啟動：SSE 會話連續 %ds 無新事件即回收' % _stale_sec)
+
+try:
+    _install_stale_session_reaper()
+except Exception as _re_e:
+    print('[reaper] 安裝失敗（不影響主服務）：%s' % _re_e)
 
 if __name__ == '__main__':
     # 同步初始配置到 mokagi

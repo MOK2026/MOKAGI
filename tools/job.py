@@ -790,7 +790,7 @@ async def heartbeat_handler(agent_name: str, agent_config: dict):
     if not root.exists():
         return
 
-    auto_mode = agent_config.get("MOK_AGENT_auto", 0) == 1
+    auto_mode = str(agent_config.get("MOK_AGENT_auto", 0)).strip().lower() in ("1", "true", "yes", "on")
     user_id = agent_config.get("ADMIN_CHAT_ID", "heart_user")
     max_retry = int(agent_config.get("MOK_MAX_RETRY", 3))
 

@@ -65,6 +65,56 @@ def _ensure_token_table():
         conn.execute('CREATE INDEX IF NOT EXISTS idx_token_workflow ON token_usage (workflow_id)')
         conn.commit()
 
+# ══ [稚|2026-10-30|P1 身分漏帳] 與 core/mokagi.py 同一套規則（工具端入口）══
+# 工具（vision/comic/...）呼叫 log_token_usage 時傳 "tool"，統一結算以 user_id
+# 精確比對，永遠配對唔到 → 漏帳。這裡改掛 billing ctx 的發起會員，
+# 原始身分寫入 extra.bill_from 保留稽核。無 ctx 時行為不變。
+_BILL_SENTINEL_USERS = frozenset(("", "tool", "system", "unknown", "none", "null",
+                                 "assistant", "default", "cron", "worker", "tool_handler"))
+_BILL_SENTINEL_AGENTS = frozenset(("", "unknown", "none", "null", "default", "助手"))
+
+
+def _resolve_bill_identity(user_id, agent_name, extra):
+    """（P1 身分漏帳）把非會員記帳身分歸還給本回合發起會員。永不拋例外。"""
+    try:
+        _u = "" if user_id is None else str(user_id).strip()
+        _a = "" if agent_name is None else str(agent_name).strip()
+        _need_u = _u.lower() in _BILL_SENTINEL_USERS
+        _need_a = (not _a) or (_a.lower() in _BILL_SENTINEL_AGENTS)
+        if not (_need_u or _need_a):
+            return user_id, agent_name, extra
+        _ctx = None
+        try:
+            import os as _os
+            import sys as _sys0
+            _core = _os.path.dirname(_os.path.abspath(__file__))
+            if _core not in _sys0.path:
+                _sys0.path.insert(0, _core)
+            import billing as _bl
+            _ctx = _bl.current_ctx()
+        except Exception:
+            _ctx = None
+        if not isinstance(_ctx, dict):
+            return user_id, agent_name, extra
+        _cu = str(_ctx.get("user_id") or "").strip()
+        _ca = str(_ctx.get("agent_name") or "").strip()
+        _ex = dict(extra) if isinstance(extra, dict) else {}
+        _tag = False
+        if _need_u and _cu and _cu.lower() not in _BILL_SENTINEL_USERS:
+            _ex["bill_from"] = _u or "(empty)"
+            user_id = _cu
+            _tag = True
+        if _need_a and _ca and _ca.lower() not in _BILL_SENTINEL_AGENTS:
+            _ex["bill_from_agent"] = _a or "(empty)"
+            agent_name = _ca
+            _tag = True
+        if _tag:
+            _ex["bill_attr"] = "billing_ctx"
+        return user_id, agent_name, (_ex or None)
+    except Exception:
+        return user_id, agent_name, extra
+
+
 def log_token_usage(
     user_id: str,
     agent_name: str,
@@ -77,6 +127,8 @@ def log_token_usage(
     extra: dict = None
 ):
     """記錄單次 LLM 調用的 token 用量"""
+    # [稚|2026-10-30|P1 身分漏帳] 非會員身分（tool/system/空）改掛本回合發起會員
+    user_id, agent_name, extra = _resolve_bill_identity(user_id, agent_name, extra)
     _ensure_token_table()
     with closing(_connect()) as conn:
         conn.execute(
@@ -89,6 +141,15 @@ def log_token_usage(
              json.dumps(extra, ensure_ascii=False) if extra else None)
         )
         conn.commit()
+
+    # [indexPage|2026-10-28 01:16 HKT|補LLM入統一帳本|加：DB 記帳後委派核心補記統一帳本（僅在 mokagi 已載入時；fail-open）]
+    try:
+        import sys as _sys
+        _mk = _sys.modules.get("mokagi")
+        if _mk is not None:
+            _mk._bill_llm_usage(total_tokens, extra, model_name)
+    except Exception:
+        pass
 
     # === cost_guard 插樁（shadow：只記帳；fail-open，絕不影響主流程）===
     try:

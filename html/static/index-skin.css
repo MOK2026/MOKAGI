@@ -671,3 +671,243 @@ body.perf-lite #chatInputWrapper::after{
 .agent-group--recent > .agent-group-header{
   color:#7ec8a8 !important;
 }
+
+/* ============================================================
+   【第六階段｜減法】春 · 2026-11-15 19:16 (HK)
+   主人原話：「美化精簡應該用減法，唔係再增加咩」
+             「而家睇落係玩具感」
+   原則：零新增元素、零刪減功能、零改動任何 emoji 圖示。
+        只做三件事 —— 統一顏色語言、去漸層、去發光。
+   範圍：本檔只被 index.html（/chat）載入。
+   復原：移除本區塊（此註解至檔尾）即完全回到原狀。
+   ============================================================ */
+
+/* ① 顏色語言收斂：中性階梯 + 單一強調色 + 2 個語義色 */
+:root{
+  --bg:#131317;
+  --surface-1:#1a1a20;
+  --surface-2:#212128;
+  --surface-3:#282830;
+  --line:rgba(255,255,255,.07);
+  --line-2:rgba(255,255,255,.12);
+  --text:#e8e8ec;
+  --text-dim:#9b9ba7;
+  --text-mute:#6e6e7a;
+  --accent:#4ec9b0;
+  --danger:#d95763;
+  --warn:#c9a227;
+  --crystal-line:rgba(255,255,255,.07);
+  --crystal-edge:none;
+  --crystal-hi:none;
+  --shadow-1:none;
+  --shadow-2:none;
+}
+
+/* ② 背景：三層彩色漸層（青綠＋紫＋藍）→ 單一中性色 */
+html, body{
+  background:var(--bg) !important;
+  background-image:none !important;
+}
+
+/* ③ 面板：漸層玻璃＋背濾 → 平面（同時省 GPU） */
+.agent-sidebar,
+.tools-panel,
+.chat-header,
+.chat-input-area,
+.agent-header,
+.tools-header{
+  background:var(--surface-1) !important;
+  background-image:none !important;
+  box-shadow:none !important;
+  -webkit-backdrop-filter:none !important;
+  backdrop-filter:none !important;
+  border-color:var(--line) !important;
+}
+.chat-input-area textarea,
+#chatInput{
+  background:transparent !important;
+  border-color:var(--line) !important;
+  box-shadow:none !important;
+}
+
+/* ④ 訊息氣泡：漸層＋內光 → 平面＋一條髮絲線 */
+.message-bubble{
+  background:var(--surface-2) !important;
+  background-image:none !important;
+  border:1px solid var(--line) !important;
+  box-shadow:none !important;
+}
+
+/* ⑤ 側欄：21 個立體圓角底盤 → 平鋪行，只留「選中／執行中」的辨識 */
+.agent-item{
+  background:transparent !important;
+  background-image:none !important;
+  border-radius:6px !important;
+  box-shadow:none !important;
+}
+.agent-item:hover{ background:var(--surface-2) !important; }
+.agent-item.active,
+.agent-item.running{
+  background:var(--surface-2) !important;
+  background-image:none !important;
+  border-left:2px solid var(--accent) !important;
+  box-shadow:none !important;
+}
+.agent-item.has-unread{ box-shadow:inset 0 0 0 1px rgba(217,87,99,.35) !important; }
+
+/* ⑦ 完成訊號｜主人 2026-11-15 22:43：「done 之後要有閃燈，話我知邊個做完」
+   因由：同日 ⑤ 的減法用 !important 清空 .agent-item 的 background/box-shadow，
+   連 style.css 的 .has-new 黃底＋左側橙條一併蓋掉，所以「做完」完全冇燈。
+   修法（純加法、只補視覺）：卡片右/左側一個 8px 閃燈 ＋ 2px 左側細線；不加底色、不加圖示、不加 DOM。 */
+.agent-item.has-new{
+  position:relative !important;
+  background:var(--surface-2) !important;
+  border-left:2px solid #f0c674 !important;
+}
+.agent-item.has-new::before{
+  content:"";
+  position:absolute; left:-3px; top:50%; margin-top:-4px;
+  width:8px; height:8px; border-radius:50%;
+  background:#f0c674; box-shadow:0 0 8px rgba(240,198,116,.9);
+  animation:doneBlink 1.2s ease-out infinite;
+  pointer-events:none; z-index:4;
+}
+/* 燈本身常亮（任何一格畫面都見到），只讓外圈光暈擴散＝「閃燈」感 */
+@keyframes doneBlink{
+  0%{ box-shadow:0 0 0 0 rgba(240,198,116,.55), 0 0 8px rgba(240,198,116,.9); }
+  70%{ box-shadow:0 0 0 6px rgba(240,198,116,0), 0 0 8px rgba(240,198,116,.9); }
+  100%{ box-shadow:0 0 0 0 rgba(240,198,116,0), 0 0 8px rgba(240,198,116,.9); }
+}
+/* 同時「選中」＋「做完未讀」時：左側細線留回青綠（話你邊張係開緊），完成訊號只靠黃點 */
+.agent-item.active.has-new{ border-left-color:var(--accent) !important; }
+@media (prefers-reduced-motion:reduce){ .agent-item.has-new::before{ animation:none !important; } }
+
+/* ⑧ 轉錄鐘｜主人 2026-11-15 22:43：「唔好要嗰個顏色，淨係要個轉錄動作」
+   main.js 會即場建 #sttBusyBar（綠底＋綠框＋「正在轉文字…」＋秒數）；
+   這裡只去色、去字、留轉圈，不改 main.js。文字與秒數仍留在 DOM（視覺隱藏），
+   aria-live／讀屏器照讀，資訊沒有消失。 */
+#sttBusyBar{
+  background:none !important;
+  border:0 !important;
+  border-radius:0 !important;
+  padding:0 !important;
+  margin:0 0 6px !important;
+  gap:7px !important;
+  min-height:0 !important;
+  color:var(--text-mute) !important;
+}
+#sttBusyBar > span:first-child{
+  width:13px !important; height:13px !important;
+  border:2px solid rgba(255,255,255,.14) !important;
+  border-top-color:var(--text-mute) !important;
+  border-radius:50% !important;
+  box-shadow:none !important;
+}
+#sttBusyBar > span:not(:first-child){
+  position:absolute !important;
+  width:1px !important; height:1px !important;
+  margin:-1px !important; padding:0 !important;
+  overflow:hidden !important;
+  clip-path:inset(50%) !important;
+  white-space:nowrap !important;
+  border:0 !important;
+}
+.agent-group-header{
+  background:transparent !important;
+  border-color:transparent !important;
+}
+.agent-group-name,
+.agent-group-arrow,
+.agent-group-count{
+  background:transparent !important;
+  color:var(--text-mute) !important;
+}
+
+/* ⑥ 送出鍵：橫跨底部的青綠漸層＋光暈 → 單一實色 */
+#sendBtn{
+  background:var(--accent) !important;
+  background-image:none !important;
+  color:#0a1f1b !important;
+  border:1px solid transparent !important;
+  box-shadow:none !important;
+  font-weight:600 !important;
+  text-shadow:none !important;
+}
+#sendBtn:hover{ background:#5ad6bd !important; background-image:none !important; }
+#sendBtn:active{ background:#43b39c !important; }
+
+/* ⑦ 提示膠囊：青綠 1px 邊框 → 中性髮絲線 */
+.quick-questions-bar .qq-chip{
+  background:transparent !important;
+  border:1px solid var(--line) !important;
+  color:var(--text-dim) !important;
+  box-shadow:none !important;
+}
+.quick-questions-bar .qq-chip:hover{
+  border-color:var(--line-2) !important;
+  color:var(--text) !important;
+}
+
+/* ⑧ 頂端 Token 能量條：通頂發光漸層 → 2px 平面細線（分級功能保留，用顏色表示） */
+.token-energy-bar{
+  background:transparent !important;
+  box-shadow:none !important;
+}
+.token-energy-bar .token-energy-fill,
+.token-energy-bar.lv-ok .token-energy-fill,
+.token-energy-bar.lv-warn .token-energy-fill,
+.token-energy-bar.lv-mid .token-energy-fill,
+.token-energy-bar.lv-low .token-energy-fill,
+.token-energy-bar.lv-danger .token-energy-fill{
+  background-image:none !important;
+  box-shadow:none !important;
+  filter:none !important;
+  height:2px !important;
+}
+.token-energy-bar .token-energy-fill{ background:var(--accent) !important; }
+.token-energy-bar.lv-warn .token-energy-fill{ background:var(--warn) !important; }
+.token-energy-bar.lv-mid .token-energy-fill,
+.token-energy-bar.lv-low .token-energy-fill,
+.token-energy-bar.lv-danger .token-energy-fill{ background:var(--danger) !important; }
+
+/* ⑨ 頂部膠囊：per-agent tone 混色 → 中性（文字仍保留 agent 名稱，功能不變） */
+button.mok-pill{
+  background:var(--surface-2) !important;
+  border:1px solid var(--line) !important;
+  color:var(--text-dim) !important;
+  box-shadow:none !important;
+}
+button.mok-pill:hover{
+  background:var(--surface-3) !important;
+  color:var(--text) !important;
+}
+button.mok-pill--danger{
+  background:rgba(217,87,99,.12) !important;
+  border-color:rgba(217,87,99,.28) !important;
+  color:#e88b93 !important;
+}
+
+/* ⑩ 浮動鈕／次要資訊：統一收斂 */
+#scrollToBottomBtn{
+  background:var(--surface-2) !important;
+  border-color:var(--line) !important;
+  box-shadow:none !important;
+}
+#scrollToBottomBtn:hover{ border-color:var(--line-2) !important; }
+.message-meta{ color:var(--text-mute) !important; }
+.tools-content .dir{ color:var(--text-dim) !important; }
+
+/* ⑪ 補充微調（19:25）：實測截圖後，全寬實色青綠過重、喧賓奪主
+   → 改為「低彩度平面底 + 青綠文字」；仍無漸層、無光暈 */
+#sendBtn{
+  background:rgba(78,201,176,.13) !important;
+  background-image:none !important;
+  color:#7fd8c4 !important;
+  border:1px solid rgba(78,201,176,.28) !important;
+  box-shadow:none !important;
+}
+#sendBtn:hover{
+  background:rgba(78,201,176,.20) !important;
+  color:#9ae3d2 !important;
+}
+#sendBtn:active{ background:rgba(78,201,176,.26) !important; }

@@ -26,46 +26,15 @@ PLUGIN_INFO = {
     "tool_schema": {
         "name": "web_search",
         "description": (
-            "搜索網頁資訊，同時使用 DuckDuckGo 和 Tavily（需配置 API Key）兩個來源，合併並去重結果。\n\n"
-            "【功能】根據用戶提供的查詢詞，返回相關網頁的標題、摘要和鏈接。\n"
-            "可選時間範圍過濾（最近 24 小時 / 一週 / 一月 / 一年），提高時效性。\n\n"
-            "【參數】\n"
-            "- `query`（必需）：搜索關鍵詞，應清晰具體。例如：「Python 非同步程式設計」、「2026 世界盃 賽程」。\n"
-            "- `timelimit`（可選）：時間範圍。有效值：`d`（24小時內）、`w`（一週內）、`m`（一月內）、`y`（一年內）。若不提供則不限時間。\n\n"
-            "【返回格式】成功時返回 JSON：\n"
-            "{\n"
-            "  \"success\": true,\n"
-            "  \"query\": \"原始查詢詞\",\n"
-            "  \"total\": 結果數量,\n"
-            "  \"results\": [\n"
-            "    {\n"
-            "      \"title\": \"網頁標題\",\n"
-            "      \"body\": \"摘要（約 200 字符）\",\n"
-            "      \"href\": \"完整鏈接 URL\"\n"
-            "    }\n"
-            "  ],\n"
-            "  \"errors\": [\"可選，記錄某個來源的錯誤信息\"]\n"
-            "}\n\n"
-            "失敗時返回 JSON（例如依賴缺失、無結果）：\n"
-            "{\n"
-            "  \"success\": false,\n"
-            "  \"error_type\": \"dependency_missing\" / \"no_results\" / ...,\n"
-            "  \"error_message\": \"詳細錯誤說明\",\n"
-            "  \"tool\": \"web_search\",\n"
-            "  \"original_args\": \"原始參數\"\n"
-            "}\n\n"
-            "【依賴與配置】\n"
-            "- 需要安裝 `duckduckgo-search` 和 `tavily-python`。若缺少，工具會返回包含 `/admin pip install ...` 安裝指令的錯誤信息，LLM 應引導用戶執行。\n"
-            "- 若需要使用 Tavily 搜索（推薦），必須在 Agent 配置文件（如 `~/.mok/.稚`）中設置 `TAVILY_API_KEY=你的金鑰`。\n"
-            "- 即使未配置 Tavily，工具仍會使用 DuckDuckGo 搜索，但結果可能較少。\n\n"
+            "搜索網頁（DuckDuckGo＋Tavily 雙源合併去重），回傳標題、摘要與連結。\n\n"
             "【何時使用】\n"
-            "- 用戶要求「搜索」、「查詢」、「找一下」、「有沒有關於...的資訊」等。\n"
-            "- 用戶想知道最新新聞、事實、產品資訊、技術問題解決方案等需要外部資訊的場景。\n"
-            "- 用戶明確要求引用來源或網頁鏈接時。\n\n"
+            "- 用戶講「搜索／查詢／找一下／有沒有關於…的資訊」。\n"
+            "- 需要最新新聞、事實、產品或技術方案等外部資訊。\n"
+            "- 用戶要求引用來源或網頁連結。\n\n"
             "【注意】\n"
-            "- 返回的 `body` 是網頁內容的摘要，可能不完整，如需詳細內容可結合 `web_fetch` 工具抓取完整網頁。\n"
-            "- 時間範圍過濾在 DuckDuckGo 上效果較好，Tavily 的時間過濾可能不完全準確。\n"
-            "- 如果兩個搜索源都失敗或返回空結果，工具會返回失敗 JSON，LLM 應告知用戶並建議更換關鍵詞。"
+            "- 回傳的 body 只是摘要；要讀網頁正文改用 web_fetch。\n"
+            "- 時間過濾在 DuckDuckGo 較準，Tavily 未必完全準確。\n"
+            "- 兩個來源都失敗時回 success=false，應告知用戶並建議換關鍵詞。"
         ),
         "parameters": {
             "type": "object",
@@ -76,7 +45,7 @@ PLUGIN_INFO = {
                 },
                 "timelimit": {
                     "type": "string",
-                    "description": "可選，時間範圍過濾。`d` = 過去24小時，`w` = 過去一週，`m` = 過去一月，`y` = 過去一年。若用戶要求「最近」、「最新」、「今天」等，應設為 `d`；「本週」設為 `w`；「本月」設為 `m`；「今年」設為 `y`。若不確定則省略此參數。",
+                    "description": "可選：d=24小時、w=一週、m=一月、y=一年。用戶講「最近／最新／今天」用 d；不確定就省略。",
                     "enum": ["d", "w", "m", "y"]
                 }
             },
@@ -277,6 +246,62 @@ def check_search_deps(agent_config: Optional[Dict] = None) -> tuple[str | None, 
 
 
 # ------------------------------------------------------------------------------------ #
+# ------------------------------------------------------------------------------------ #
+# P1-A（2026-10-28）Tavily 額度熔斷：與 ds_search 共用同一份狀態檔
+#   舊版 web_search 完全沒有冷卻檢查，額度爆表仍被每輪狂打
+#   （10-20~10-28 累計 163 次，10-27 13:10 UTC 單分鐘 21 次）。
+#   ds_search 早有 6 小時冷卻，但兩邊狀態不互通；此處接入同一份
+#   tavily_state.json：任一邊觸發冷卻，另一邊即時跟隨。
+#   壞檔一律視為未冷卻，避免狀態檔損毀時把搜尋永久鎖死。
+# ------------------------------------------------------------------------------------ #
+import re as _re_p1a
+
+_STATE_DIR = os.path.join(os.path.expanduser("~"), ".mok", "agent", "泠",
+                          "jobs", "ds_search_tool", "state")
+TAVILY_STATE_FILE = os.path.join(_STATE_DIR, "tavily_state.json")
+TAVILY_COOLDOWN = int(os.environ.get("DSSEARCH_TAVILY_COOLDOWN", "21600"))
+
+
+def _tavily_cooldown_left() -> int:
+    """回傳剩餘冷卻秒數（0 = 未冷卻）。讀不到或壞檔一律回 0。"""
+    try:
+        with open(TAVILY_STATE_FILE, "r", encoding="utf-8") as f:
+            until = float((json.load(f) or {}).get("blocked_until", 0) or 0)
+    except Exception:
+        return 0
+    return max(0, int(until - time.time()))
+
+
+def _tavily_mark_blocked(status: int, msg: str) -> None:
+    """寫入冷卻狀態（原子寫；多 agent 並行安全）。"""
+    try:
+        os.makedirs(_STATE_DIR, exist_ok=True)
+        tmp = TAVILY_STATE_FILE + ".tmp%d" % os.getpid()
+        payload = {"blocked_until": time.time() + TAVILY_COOLDOWN,
+                   "status": int(status), "msg": (msg or "")[:200],
+                   "at": time.strftime("%Y-%m-%d %H:%M:%S"), "by": "web_search"}
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, TAVILY_STATE_FILE)
+    except Exception:
+        logging.warning("寫入 Tavily 冷卻狀態失敗", exc_info=True)
+
+
+def _tavily_error_status(exc: Exception) -> int:
+    """從例外辨識 Tavily 額度類錯誤：回傳 HTTP 碼，非額度錯誤回 0。"""
+    name = type(exc).__name__
+    if "UsageLimit" in name:      # SDK 對 429 專用型別；detail 為空也不會漏判
+        return 429
+    txt = ("%r %s" % (exc, exc)).lower()
+    m = _re_p1a.search(r"(429|432|433)", txt)
+    if m:
+        return int(m.group(1))
+    for kw in ("usage limit", "rate limit", "quota", "too many requests", "exceeded"):
+        if kw in txt:
+            return 429
+    return 0
+
+
 # 函式: _do_search_via_tavily
 # 用途: 使用 Tavily API 執行搜尋，回傳統一的 JSON 結構。
 # 設計:
@@ -288,6 +313,13 @@ def check_search_deps(agent_config: Optional[Dict] = None) -> tuple[str | None, 
 # ------------------------------------------------------------------------------------ #
 async def _do_search_via_tavily(params: dict, api_key: str) -> dict:
     """使用 Tavily API 進行搜尋"""
+
+    # P1-A：熔斷前置檢查（與 ds_search 共用狀態；冷卻中直接跳過、不發請求）
+    _left = _tavily_cooldown_left()
+    if _left > 0:
+        logging.info("Tavily 冷卻中（剩 %d 分鐘），跳過", max(1, _left // 60))
+        return {"success": False, "skipped": "tavily_cooldown",
+                "error": "skipped:tavily_cooldown(剩 %d 分鐘)" % max(1, _left // 60)}
 
     from tavily import TavilyClient
 
@@ -337,6 +369,12 @@ async def _do_search_via_tavily(params: dict, api_key: str) -> dict:
 
     except Exception as e:
         logging.exception("Tavily 搜尋失敗")
+        _st = _tavily_error_status(e)
+        if _st:
+            _tavily_mark_blocked(_st, str(e))
+            logging.warning("Tavily 額度類錯誤 HTTP %s → 冷卻 %d 分鐘", _st, TAVILY_COOLDOWN // 60)
+            return {"success": False, "skipped": "tavily_cooldown",
+                    "error": "skipped:tavily_quota(HTTP %s)" % _st}
         return {"success": False, "error": f"搜尋異常: {html.escape(str(e))}"}
 
 
