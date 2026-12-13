@@ -10,7 +10,7 @@
  *
  * 用法：
  *   await MokAgiPrice.ready()            // 等待價格就緒
- *   MokAgiPrice.perMillion               // 68（每百萬 token 價格）
+ *   MokAgiPrice.perMillion               // 68（每百萬 詞元 價格）
  *   MokAgiPrice.perToken                 // 0.000068
  *   MokAgiPrice.setupFee                 // 5000
  *   MokAgiPrice.formatHKD(tokens)        // 計算並格式化費用
@@ -24,7 +24,7 @@ window.MokAgiPrice = (function () {
         setup_fee: 5000,
         github: "https://github.com/MOK2026/MOKAGI",
         display: {
-            per_million: "HK$68 / 百萬 token",
+            per_million: "HK$68 / 百萬 詞元",
             setup_fee: "HK$5,000"
         }
     };

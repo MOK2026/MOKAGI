@@ -170,18 +170,32 @@ def _connect(maid):
 
 
 # ------------------------------------------------------------------ vast.ai API
-def collect_api_keys():
-    """收集所有侍女（含共用 skill）的 VAST_API_KEY，去重。"""
-    keys, seen = [], set()
-    cands = [os.path.join(SKILL_VASTAI, ".env")]
+def collect_key_sources():
+    """收集 VAST_API_KEY 及其來源（哪個侍女 / 哪條路徑）。
+
+    ★ 2026-12-12 主人修正令：
+      帳單一律以「各侍女自己的 jobs/vastai/.env」為準；
+      共用 skill/vastai/.env 只在完全沒有任何侍女設 key 時作後備。
+      舊版把共用 skill .env 排第一 → 只要有舊 key 就會指錯帳戶。
+    """
+    out, seen = [], set()
     for m in discover_maids():
-        cands.append(os.path.join(maid_dir(m), ".env"))
-    for p in cands:
+        p = os.path.join(maid_dir(m), ".env")
         k = _read_env(p).get("VAST_API_KEY")
         if k and k not in seen:
             seen.add(k)
-            keys.append(k)
-    return keys
+            out.append({"key": k, "maid": m, "path": p, "shared": False})
+    shared_path = os.path.join(SKILL_VASTAI, ".env")
+    k = _read_env(shared_path).get("VAST_API_KEY")
+    if k and k not in seen:
+        seen.add(k)
+        out.append({"key": k, "maid": None, "path": shared_path, "shared": True})
+    return out
+
+
+def collect_api_keys():
+    """收集所有侍女的 VAST_API_KEY，去重（共用 skill 只作後備，排最後）。"""
+    return [s["key"] for s in collect_key_sources()]
 
 
 def _api_get(path, key, timeout=15):
@@ -213,19 +227,34 @@ def fetch_instances(keys=None):
 
 
 def fetch_account(keys=None):
-    """回傳 vast 帳戶資訊（餘額 / credit / 累計消費）。"""
-    keys = collect_api_keys() if keys is None else keys
-    for k in keys:
+    """回傳 vast 帳戶資訊（實際可用餘額 / 累計消費）。
+
+    ★ 2026-12-12 主人修正：
+      1) 逐個侍女自己的 .env 取 key（共用 skill .env 只作後備），確保指向真正在用的帳戶。
+      2) vast 的 balance 多數是 0，錢在 credit（預付額）→
+         實際可用 = balance + credit；只顯示 balance 會變 US$0.00（錯）。
+      3) 回傳 source / source_path（哪個侍女、哪條 .env），方便核對「指向」是否正確。
+    """
+    if keys is None:
+        sources = collect_key_sources()
+    else:
+        sources = [{"key": k, "maid": None, "path": None, "shared": False} for k in keys]
+    for s in sources:
         try:
-            u = _api_get("/users/current/", k)
-            return {
-                "username": u.get("username"),
-                "balance": u.get("balance"),
-                "credit": u.get("credit"),
-                "total_spend": u.get("total_spend"),
-            }
+            u = _api_get("/users/current/", s["key"])
         except Exception:
             continue
+        bal = _num(u.get("balance")) or 0.0
+        cred = _num(u.get("credit")) or 0.0
+        return {
+            "username": u.get("username") or u.get("email"),
+            "balance": bal,
+            "credit": cred,
+            "available": round(bal + cred, 6),
+            "total_spend": u.get("total_spend"),
+            "source": s.get("maid") or "skill/vastai",
+            "source_path": s.get("path"),
+        }
     return {}
 
 
@@ -453,10 +482,26 @@ def status_payload(sync_first=True, now=None):
     total_sessions = len(by_id)
     running_now = sum(1 for s in by_id.values() if s["status"] == "running")
 
+    # 豬女 2026-12-12：additive — 即時在做什麼（負載／ComfyUI 隊列／閒置）
+    live_map = {}
+    try:
+        import gpu_live
+        _insts, _lerr, _lok = fetch_instances()
+        if _lok:
+            live_map = gpu_live.probe_all(_insts, now=now)
+        for _m in maids_payload:
+            for _s in _m["sessions"]:
+                _lv = live_map.get(str(_s.get("instance_id")))
+                if _lv:
+                    _s["live"] = _lv
+    except Exception as _e:
+        live_map = {"_error": "%s: %s" % (type(_e).__name__, _e)}
+
     return {
         "ok": True,
         "updated_at": now,
         "vast_account": fetch_account(),
+        "live": live_map,
         "maids": maids_payload,
         "totals": {
             "running": running_now,

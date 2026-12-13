@@ -15,6 +15,7 @@ CLI: python3 skill_index.py [build|show]
 import json
 import os
 import re
+import sys
 import time
 
 SKILL_DIR = os.path.expanduser("~/.mok/skill")
@@ -23,6 +24,7 @@ MAX_DESC = 88
 BLOCK_MAX = 60
 STUB_SIZE = 300
 PINS_PATH = os.path.join(SKILL_DIR, "_pins.json")
+_CORE_DIR = os.path.join(os.path.dirname(SKILL_DIR), "core")   # core/context.py 所在；用於讀「當前 agent」
 USAGE_LOG = os.path.join(SKILL_DIR, "_route_log.jsonl")
 SECTION_MAX = 4000
 
@@ -222,6 +224,78 @@ def load_pins(path=None):
     return pins, hide, weights
 
 
+# ── agent 專屬置頂（2026-11-24 會計女）──────────────────────────────
+# 目的：對客／收費類 agent（MOK_AGENT_group=vip agent）與出單專員，常駐索引最前
+#       直接見到「發票／收據」；其餘 agent 一律維持原排序（零影響）。
+# 只影響「渲染給該 agent 看」的那一份文字，不改共用的 skill/_index.json。
+
+def load_agent_pins(path=None):
+    """讀 _pins.json 的 agent_pins：{groups: [...], agents: [...], skills: [...]}。
+    缺檔／壞檔／舊格式 → 回 {}（＝無作用，行為與改動前完全相同）。"""
+    try:
+        with open(path or PINS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    ap = data.get("agent_pins")
+    return ap if isinstance(ap, dict) else {}
+
+
+def current_agent():
+    """回傳 (agent 名, MOK_AGENT_group)；讀不到 → (None, None)。
+
+    來源是 core/context.py 的 _agent_config_ctx（contextvar）：同一協程內設定，
+    多 agent 並行時互不汙染；工具／CLI 程序沒有這個上下文 → 自然回 None。
+    """
+    if _CORE_DIR and _CORE_DIR not in sys.path:
+        sys.path.append(_CORE_DIR)
+    try:
+        import context as _ctx
+        cfg = _ctx._agent_config_ctx.get()
+    except Exception:
+        return None, None
+    if not isinstance(cfg, dict):
+        return None, None
+    name = str(cfg.get("MOK_AGENT_NAME") or "").strip() or None
+    group = str(cfg.get("MOK_AGENT_group") or "").strip() or None
+    return name, group
+
+
+def agent_pin_names(agent=None, group=None):
+    """本 agent 是否屬置頂對象：是 → 回要置頂的技能名（照設定序）；否 → []。"""
+    cfg = load_agent_pins()
+    if not cfg:
+        return []
+    agents = {str(x) for x in (cfg.get("agents") or [])}
+    groups = {str(x) for x in (cfg.get("groups") or [])}
+    if not ((agent and agent in agents) or (group and group in groups)):
+        return []
+    return [str(x) for x in (cfg.get("skills") or []) if str(x).strip()]
+
+
+def _apply_agent_pins(skills, names):
+    """把指定技能搬到最前並標 📌；找不到的技能直接略過（不報錯、不影響其他人）。"""
+    if not names:
+        return skills
+    by_name = {}
+    for s in skills:
+        by_name.setdefault(s.get("name"), s)
+    head, seen = [], set()
+    for n in names:
+        s = by_name.get(n)
+        if s is None or n in seen:
+            continue
+        seen.add(n)
+        s2 = dict(s)
+        s2["pin"] = True
+        head.append(s2)
+    if not head:
+        return skills
+    return head + [s for s in skills if s.get("name") not in seen]
+
+
 def load_usage(path=None, tail=5000):
     """從 route_feedback 的 _route_log.jsonl 尾段統計每個技能被 view 幾次。
     只讀不寫；讀不到就當 0，索引仍可用。"""
@@ -365,10 +439,14 @@ def _stale():
     return False
 
 
-def render_block(idx, max_items=BLOCK_MAX):
+def render_block(idx, max_items=BLOCK_MAX, agent=None, group=None):
     skills = [s for s in idx.get("skills", []) if not s.get("stub")]
     if not skills:
         return ""
+    # agent 專屬置頂：只改這一個 agent 見到的排序，共用 _index.json 不動
+    if agent is None and group is None:
+        agent, group = current_agent()
+    skills = _apply_agent_pins(skills, agent_pin_names(agent, group))
     lines = ["【技能索引】只列「技能名（觸發詞）」；找技能看這張表，命中就直接用，"
              "不要再一輪輪 skill list / skill search 亂翻。找不到才試 find(\"<你的需求>\")。"]
     shown = skills[:max_items]
@@ -411,9 +489,21 @@ def _self_refresh():
         pass
 
 
-def block(max_items=BLOCK_MAX):
-    """給 system prompt 用；有 mtime 快取，多數呼叫零成本。"""
+def block(max_items=BLOCK_MAX, agent=None, group=None):
+    """給 system prompt 用；有 mtime 快取，多數呼叫零成本。
+
+    agent/group 省略時自動由 core/context.py 的 contextvar 取得；
+    不同 agent 的置頂結果不同，所以快取鍵要把 agent 一併算入。
+    """
     _self_refresh()
+    try:  # 2026-12-11 衍：工具層即時熱重載（改 tools/*.py 毋須重啟）
+        from tool_hotload import maybe_reload as _hot
+        _hot()
+    except Exception:
+        pass
+    if agent is None and group is None:
+        agent, group = current_agent()
+    _apkey = (agent, group, tuple(agent_pin_names(agent, group)), int(max_items))
     try:
         if _stale():
             build_index()
@@ -421,10 +511,12 @@ def block(max_items=BLOCK_MAX):
     except OSError:
         build_index()
         key = None
-    if _BLOCK_CACHE["key"] == key and _BLOCK_CACHE["text"]:
+    if (_BLOCK_CACHE["key"] == key and _BLOCK_CACHE.get("apkey") == _apkey
+            and _BLOCK_CACHE["text"]):
         return _BLOCK_CACHE["text"]
-    text = render_block(load_index(), max_items=max_items)
+    text = render_block(load_index(), max_items=max_items, agent=agent, group=group)
     _BLOCK_CACHE["key"] = key
+    _BLOCK_CACHE["apkey"] = _apkey
     _BLOCK_CACHE["text"] = text
     return text
 

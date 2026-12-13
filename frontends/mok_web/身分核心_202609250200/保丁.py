@@ -564,7 +564,33 @@ def _identity_plan_key(username, plan):
             return 'admin'
     except Exception:
         pass
-    return plan if plan in _IDENTITY_PLAN_POLICY else 'free'
+    plan = str(plan or '').strip().lower()
+    if plan in _IDENTITY_PLAN_POLICY:
+        return plan
+    if plan.startswith('vip'):
+        return 'vip'      # 2026-12-10 春：vip 家族（vip_a02 等專用副本）沿用 vip 身分
+    return 'free'
+
+
+def _hkt_str(ts):
+    """epoch → 香港時間字串（預設 UTC+8，可用 MOK_ADMIN_TIME_ZONE 覆寫）；0/None 回 "-"。
+
+    2026-11-09 稚：對外 API 原本只回原始 epoch，客戶端若用 UTC 顯示會差 8 小時。
+    """
+    try:
+        ts = float(ts or 0)
+    except Exception:
+        return "-"
+    if ts <= 0:
+        return "-"
+    try:
+        off = int(float(os.environ.get('MOK_ADMIN_TIME_ZONE') or 8))
+    except Exception:
+        off = 8
+    try:
+        return time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts + off * 3600))
+    except Exception:
+        return "-"
 
 
 def _collect_identity(username, agent_name=None):
@@ -609,6 +635,8 @@ def _collect_identity(username, agent_name=None):
         'month_quota': quota,
         'remaining_month': remaining_month,
         'last_login': user.get('last_login') or 0,
+        # 2026-11-09 稚：補香港時間字串（只新增欄位，既有 last_login 原值不動）。
+        'last_login_hkt': _hkt_str(user.get('last_login')),
         'agent_name': agent_name,
         'ts': time.time(),
     }

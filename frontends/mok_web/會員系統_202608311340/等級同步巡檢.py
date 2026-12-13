@@ -26,7 +26,7 @@ PLANS = ('pro', 'vip')
 # 祖父白名單：名單內帳號一律 vip（不受餘額／付費紀錄影響）。
 _GF_EXPR = "EXISTS (SELECT 1 FROM member_vip_grandfather g WHERE g.username=users.username)"
 EXPR = ("CASE WHEN " + _GF_EXPR + " THEN 'vip' "
-        "WHEN vip_eligible=1 AND balance_tokens>0 THEN 'vip' ELSE 'pro' END")
+        "WHEN vip_eligible=1 AND COALESCE(paid_balance,0)>=0 THEN 'vip' ELSE 'pro' END")
 
 
 def _find_db():
@@ -81,11 +81,18 @@ def main():
                               "SELECT 1 FROM ledger l WHERE l.username=users.username "
                               "AND l.delta_tokens>0 AND l.reason LIKE 'recharge%')")
                 migrated = True
-            c.execute('UPDATE users SET vip_eligible=0 WHERE balance_tokens<=0 AND plan IN (?,?) '
+            c.execute('UPDATE users SET vip_eligible=0 WHERE COALESCE(paid_balance,0)<0 AND plan IN (?,?) '
                       'AND username NOT IN (SELECT username FROM member_vip_grandfather)', PLANS)
             cur = c.execute(
                 'UPDATE users SET plan=' + EXPR + ' WHERE plan IN (?,?) AND plan<>' + EXPR, PLANS)
             n = cur.rowcount or 0
+            # ★ 凜 2026-10-22：兜底升級 —— 已付費(vip_eligible=1)或祖父名單、
+            #   且餘額>0 的 free 帳號應為 vip。原掃描範圍只有 pro/vip，free 永遠升不上。
+            cur2 = c.execute(
+                "UPDATE users SET plan='vip' WHERE plan='free' AND COALESCE(paid_balance,0)>=0 AND ("
+                "vip_eligible=1 OR EXISTS (SELECT 1 FROM member_vip_grandfather g "
+                "WHERE g.username=users.username))")
+            n += (cur2.rowcount or 0)
             c.commit()
     except Exception as e:
         print('[等級同步] 失敗: %s' % e)

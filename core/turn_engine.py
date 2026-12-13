@@ -133,6 +133,19 @@ async def process_message(
             pass
 
     
+    # ★ 2026-12-11 mokagi說明：訪客「一句話出圖」快速通道（不經 LLM／不耗工具額度）
+    #   背景：tier_policy 給訪客「工具最多 1 次」，舊路徑會先用光去查路由，
+    #         再由被派中的 agent 回「額度不足」→ 有能力卻一個圖都出不到。
+    #   做法：在模型／路由之前，偵測「純出圖」意圖（僅訪客），直接呼叫出圖端點並回圖。
+    #   安全：只對 guest id 生效；任何異常一律吞掉回落原流程；不影響會員／admin／其他 agent。
+    try:
+        from quick_image import try_handle as _qi_try_handle
+        _qi_res = await _qi_try_handle(text, user_id, stream_callback, platform=platform)
+        if isinstance(_qi_res, dict) and _qi_res.get("handled"):
+            return None if stream_callback is not None else _qi_res.get("text")
+    except Exception as _qi_err:
+        print(f"[quick_image] 略過（回落原流程）：{_qi_err!r}")
+
     MOK_AGENT_ICON = agent_config.get("MOK_AGENT_ICON", "🌸")   # agent icon
     owner = agent_config.get("MOK_ADMIN_NAME", "用戶")              # 用戶名
     owner_time = agent_config.get("MOK_ADMIN_TIME_ZONE", 0)         # 用戶時區
@@ -1113,7 +1126,8 @@ async def process_message(
             except Exception as _e:
                 logging.warning("[loop_guard] save_pending_task 失敗: %s" % _e)
             try:
-                _msg = _lg.build_pause_report(reason, iteration, max_iterations, task_code) if _lg else (
+                # [靜|2026-11-29|額度引導] 多傳 platform：只有 web 才附 [[行動]] 按鈕，TG 不會見到原始標記
+                _msg = _lg.build_pause_report(reason, iteration, max_iterations, task_code, platform) if _lg else (
                     "⏳ 已自動收尾（%s）。繼續碼：%s" % (reason, task_code))
             except Exception:
                 _msg = "⏳ 已自動收尾（%s）。" % reason
@@ -1846,6 +1860,76 @@ async def process_message(
         if not final_reply_text:
             final_reply_text = "（無回覆）"
 
+        # ===== L5 拒答專用包底（2026-11-23 稚｜依主人指示）=====
+        # 只在 agent 設定 MOK_REFUSAL_BACKSTOP=1 時生效（預設全關，其他 agent 零改動）。
+        # 一般模型成功回覆、但內容被判定為安全拒答 → 用不審查包底模型重寫「這一輪」，
+        # 下一輪照樣先用正常模型；不改任何設定、不改 MOK_CURRENT_MODEL。
+        _refusal_backstop_label = ""
+        try:
+            import importlib as _rb_il
+            import os as _rb_os
+            import refusal_backstop as _rb
+            # 2026-11-23 稚：進程 sys.modules 會快取舊版模組，只改檔案不會生效
+            #   （實測：17:22 重啟後，17:28 加的粵語指紋從未載入 -> 偵測永遠 False 且無 log）
+            #   按 mtime 熱重載：以後改 refusal_backstop.py 免重啟即生效。
+            try:
+                _rb_mt = _rb_os.path.getmtime(_rb.__file__)
+                if getattr(_rb, "_MOK_LOADED_MTIME", None) != _rb_mt:
+                    _rb = _rb_il.reload(_rb)
+                    _rb._MOK_LOADED_MTIME = _rb_mt
+            except Exception:
+                pass
+            # 2026-11-23 18:20 稚｜主人指示「只限我本人用」：非 admin 對話一律不走包底。
+            #   包底會把回覆改寫成露骨內容；indexPage 是公開首頁，訪客絕不可觸發。
+            #   判定失敗一律 fail-closed（不放行），寧可少一次包底，不可漏給外人。
+            _rb_on = False
+            try:
+                _rb_on = bool(_rb.enabled(agent_config))
+            except Exception:
+                _rb_on = False
+            _rb_ok = False
+            if _rb_on:
+                try:
+                    _rb_ok = bool(_rb.caller_allowed(user_id, agent_config))
+                except Exception:
+                    _rb_ok = False
+            if (not _rb_ok) and _rb_on:
+                # 被 admin 閘擋住時留痕：日後若主人本人被誤擋，一眼看得出是閘而非模型
+                try:
+                    if _rb.looks_like_refusal(final_reply_text, agent_config):
+                        logging.info("拒答包底跳過：非 admin 對話（user=%s, agent=%s）",
+                                     str(user_id)[:24], str(agent_name or "")[:24])
+                except Exception:
+                    pass
+            if _rb_ok and _rb.looks_like_refusal(final_reply_text, agent_config):
+                _rb_txt, _rb_label = await _rb.answer(messages, agent_config, user_text=text, user_id=user_id)
+                if _rb_txt:
+                    final_reply_text = _rb_txt
+                    _refusal_backstop_label = _rb_label
+                    # 2026-12-08 衍｜主人：「我喺前台完全睇唔到變化」。三處必改：
+                    #   ① 頁尾模型名要換成真正出手的模型（原本永遠寫死原模型）
+                    #   ② 回覆文字本身帶可見標記（不靠前端版本，舊頁面照樣睇得到）
+                    #   ③ 即時推 backstop 事件，前端可即場換走已串流的拒絕原文
+                    _rb_shown = str(_rb_label).split(":", 1)[-1].strip() or "包底模型"
+                    # 2026-12-08 衍｜修正 UnboundLocalError：此段在 _run() 內，
+                    # 直接賦值 model_name 會令整個 _run 的 model_name 變成本地變數，
+                    # 令前面 562 等處在賦值前即報錯。改用獨立局部變數。
+                    _model_shown = model_name
+                    if _rb_shown != str(_model_shown):
+                        _model_shown = "%s → %s（包底）" % (_model_shown, _rb_shown)
+                    else:
+                        _model_shown = "%s（同模型重寫）" % _model_shown
+                    if "〔包底重寫：" not in final_reply_text:
+                        # refusal_backstop 已自帶標記時不重複（無需重啟亦已可見）
+                        final_reply_text = final_reply_text.rstrip() + "\n\n〔包底重寫：%s〕" % _rb_shown
+                    try:
+                        await _send({"type": "backstop", "content": final_reply_text,
+                                     "label": _rb_label, "model_name": _model_shown})
+                    except Exception:
+                        pass
+        except Exception as _rb_err:
+            logging.warning("拒答包底失敗（保留原回覆）：%s", str(_rb_err)[:160])
+
         # 🔧 三刀③-2（2026-09-27）：fallback 只補發「自然語言」；
         # 純工具輪（沒有任何自然語言）改送中性提示，絕不把工具原文貼進氣泡。
         if (not full_reply_collected.strip()) and (not _reply_text_streamed):
@@ -1869,7 +1953,7 @@ async def process_message(
             logging.error(f"保存歷史失敗: {e}", exc_info=True)
             conv_id = None
         finally:
-            await _send({"type": "done", "conv_id": conv_id, "final_reply": final_reply_text, "model_name": model_name})
+            await _send({"type": "done", "conv_id": conv_id, "final_reply": final_reply_text, "model_name": locals().get("_model_shown") or model_name, "backstop": locals().get("_refusal_backstop_label", ""), "backstop_replace": 1 if locals().get("_refusal_backstop_label") else 0})
 
 
 

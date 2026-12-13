@@ -549,10 +549,12 @@ _BLOCK_NONPUBLIC_GUEST = True      # 訪客瀏覽非公開層頁面是否擋下�
 _QUOTA_PATHS = ('/api/chat', '/api/chat/start')
 # 【2026-09-27】匿名（未登入）專屬額度：每 sid 固定值，不套用 free 的月額度。
 # 主機指令（2026-09-30 更新）：訪客額度改與 FREE 月計同額 → 每訪客身分每月 50000 tokens。
-_GUEST_SID_QUOTA = 50000
+_GUEST_SID_QUOTA = 50000  # 訪客（未登入）每人每月上限；實際用量一律以 token_usage 為準（2026-10-22 凜）
 # 【2026-10-02 凜｜主人交付】free／訪客硬擋：月 50k token（不變）＋ 每小時最多 3 次。
 #   超額＝直接拒絕（完全不呼叫 LLM），回一句寫死的「註冊 / 登入會員」引導句。
-_GUEST_HOUR_LIMIT = 3
+# 【2026-11-18 凜｜主人語音指示】取消「每小時最多 3 次」：設 0 = 停用該檢查（檢查式為 _GUEST_HOUR_LIMIT > 0）。
+#   原因：訪客只講一輪就被擋，體驗中斷。改為「用到月額度耗盡為止」；月 50k token 上限不變。
+_GUEST_HOUR_LIMIT = 0
 _GUEST_BLOCK_MSG = {
     'hour': '⏳ 免費體驗每小時最多 3 次對話，本小時的次數已用完。\n'
             '請稍後再試，或立即「註冊 / 登入會員」繼續使用。',
@@ -645,6 +647,19 @@ def _v2_guest_id():
             return 'guest:' + str(_sid)
     except Exception:
         pass
+    # 【2026-10-22 凜｜訪客配額修正】載入順序補救：
+    # 本補丁（載入序第 3）的 before_request 早於「匿名產物」（第 22）執行，
+    # 故配額檢查階段 g._anon_sid 尚未設定；改為直接呼叫匿名產物公開的 cookie 解析（同一套簽章驗證）。
+    # 少了這段，_guest_quota_check 會恆早退 → 月額度與每小時上限形同虛設。
+    try:
+        _anon = getattr(main, 'mok_anon', None) or {}
+        _f = _anon.get('sid_from_cookie')
+        if callable(_f):
+            _s = _f()
+            if _s and 8 <= len('guest:' + str(_s)) <= 48:
+                return 'guest:' + str(_s)
+    except Exception:
+        pass
     try:
         from flask import session as _S, request as _R
         g = _S.get('mok_guest_id')
@@ -671,7 +686,27 @@ def _v2_this_month():
 
 
 def _guest_used(g, month=None):
+    """【2026-10-22 凜｜訪客配額修正】改以 token_usage 為單一真相（與顯示端同源）。
+
+    舊版只讀 guest_usage.used，而該欄的累加器 _guest_tokens_since 在串流回覆下恆為 0
+    （token_usage 於 after_request 之後才落庫）→ 造成「畫面扣到 0、實際卻無限使用」。
+    現與「用量身分」補丁的 /api/me/usage 同一算法，顯示與執法永遠一致。
+    """
     month = month or _v2_this_month()
+    try:
+        import sqlite3 as _sq
+        _db = os.path.expanduser('~/.mok/.memory/chat_history.db')
+        with _sq.connect('file:%s?mode=ro' % _db, uri=True, timeout=10) as c:
+            r = c.execute(
+                "SELECT COALESCE(SUM(total_tokens),0) FROM token_usage "
+                "WHERE user_id=? AND strftime('%Y-%m', datetime(timestamp,'unixepoch','localtime'))=?",
+                (g, month)).fetchone()
+            _v = int(r[0] or 0)
+        if _v > 0:
+            return _v
+    except Exception:
+        pass
+    # 回落舊表（token_usage 尚無該身分資料時，例如剛建立身分的第一秒）
     try:
         with _db_lock, _conn() as c:
             r = c.execute('SELECT used FROM guest_usage WHERE guest_id=? AND month=?', (g, month)).fetchone()
@@ -739,6 +774,26 @@ def _guest_bump(g, plan=None, tokens=0):
             if cur.rowcount == 0:
                 c.execute('INSERT OR IGNORE INTO guest_usage (guest_id, month, plan, used, first_ts, last_ts) '
                           'VALUES (?,?,?,?,?,?)', (g, month, plan, add, now, now))
+            c.commit()
+    except Exception:
+        pass
+
+
+def _guest_set_used(g, total):
+    """【2026-10-22 凜｜訪客配額修正】以「絕對值」回寫 guest_usage.used（僅供審計／後台顯示）。
+
+    舊版用累加（_guest_bump），串流回覆下每次加 0 → 全表 used 恆為 0、後台數字失真。
+    """
+    month = _v2_this_month()
+    now = _v2_time.time()
+    try:
+        _tot = max(0, int(total or 0))
+        with _db_lock, _conn() as c:
+            cur = c.execute('UPDATE guest_usage SET used=?, last_ts=? WHERE guest_id=? AND month=?',
+                            (_tot, now, g, month))
+            if cur.rowcount == 0:
+                c.execute('INSERT OR IGNORE INTO guest_usage (guest_id, month, used, first_ts, last_ts) '
+                          'VALUES (?,?,?,?,?)', (g, month, _tot, now, now))
             c.commit()
     except Exception:
         pass
@@ -926,7 +981,9 @@ def _guest_quota_count(resp):
             return resp
         g = _v2_guest_id()
         if g and _public_plans():
-            _guest_bump(g, None, _guest_tokens_since(g))
+            # 【2026-10-22 凜｜訪客配額修正】改寫「絕對值」：
+            # 原 _guest_bump 依「本次請求窗口」增量，而串流回覆的 token_usage 在 after_request 之後才落庫 → 恆 0。
+            _guest_set_used(g, _guest_used(g))
     except Exception:
         pass
     return resp
@@ -1192,14 +1249,25 @@ def _perm_checks(plan, agents_avail, pets_avail):
 
     pg_txt = '' if pg_all else '\n'.join(x for x in pg if x != '*')
     _pg_cb = ' checked' if pg_all else ''
-    pages_html = ('<section class="sec"><div class="sech"><span class="num">②</span><span>可瀏覽頁面</span></div>'
+    _pg_sum = ('目前：不限頁面（*）' if pg_all else ('目前：%d 條指定路徑' % len([x for x in pg if x])))
+    pages_html = ('<details class="sec acc">'
+                  '<style>details.acc>summary::-webkit-details-marker{display:none}details.acc>summary{list-style:none}</style>'
+                  '<summary class="sech" style="cursor:pointer;display:flex;align-items:center;gap:8px">'
+                  '<span class="num">②</span><span>可瀏覽頁面</span>'
+                  '<span class="hint" style="margin-left:auto;font-size:11px;color:var(--dim);font-weight:400">%s ▾</span>'
+                  '</summary>'
+                  '<div class="accbody" style="padding-top:10px">'
                   '<label class="allrow"><input type="checkbox" name="pages_all" value="1"%s '
                   'onchange="plansPagesToggle(this)"><span>不限頁面（*）</span>'
                   '<span class="hint">取消才需填白名單</span></label>'
+                  '<div class="small" style="margin-top:8px;padding:8px 10px;border-left:3px solid #e0a33e;background:#1a1f30;color:#e0a33e;line-height:1.55">'
+                  '⚠ 勾選「不限頁面（*）」後，白名單會存成 [&quot;*&quot;]，此時頻道清單的 F（可瀏覽頁面）按鈕會被系統以 409 拒絕：'
+                  '因為 * 已包含全部頁面，再逐頁切換會形成矛盾。要逐頁控制，請先取消本勾選。</div>'
                   '<textarea name="pages_txt" style="margin-top:10px"'
                   ' placeholder="每行一個路徑，例如：&#10;/&#10;/member&#10;/some/page"%s>%s</textarea>'
-                  '<div class="small" style="margin-top:6px">留空＝不限制（儲存時自動視為 *）。</div></section>'
-                  % (_pg_cb, ' disabled' if pg_all else '', _esc(pg_txt)))
+                  '<div class="small" style="margin-top:6px">留空＝不限制（儲存時自動視為 *）。</div>'
+                  '</div></details>'
+                  % (_pg_sum, _pg_cb, ' disabled' if pg_all else '', _esc(pg_txt)))
 
     inner_js = """
 <script>

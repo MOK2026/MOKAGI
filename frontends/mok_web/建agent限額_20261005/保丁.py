@@ -160,7 +160,7 @@ def _decide():
                               '如需更多，請升級為 VIP。'
                               % (PRO_MAX_AGENTS, owned)), uname
         return True, 0, '', uname
-    if plan == 'vip':
+    if plan.startswith('vip'):   # 2026-12-10 春：vip 家族（vip_a02 等專用副本）同享 vip 建agent額度
         if owned < 1:
             return True, 0, '', uname          # 首個免費
         bal = int(u.get('balance_tokens') or 0)

@@ -30,6 +30,16 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+try:
+    import audio_guard as _audio_guard
+except Exception:
+    try:
+        import sys as _sys, os as _os
+        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        import audio_guard as _audio_guard
+    except Exception:
+        _audio_guard = None
+
 # ---------- 可選依賴 ----------
 try:
     import requests
@@ -93,7 +103,10 @@ PLUGIN_INFO = {
         "name": "tts",
         "description": (
             "文字轉語音（Microsoft Edge TTS），輸出自然 MP3。Telegram 下直接發語音訊息；Web 下回傳可直接播放的語音 URL。\n\n"
-            "【語音角色】xiaoxiao（預設，年輕甜美女聲）、xiaoyi（小女孩）、yunxi（青年男聲）、yunyang（新聞男聲）、cantonese／gaam（粵語女聲）。\n\n"
+            "【語音角色｜edge-tts】xiaoxiao（預設，年輕甜美女聲）、xiaoyi（小女孩）、yunxi（青年男聲）、yunyang（新聞男聲）、cantonese／gaam（粵語女聲）。\n\n"
+            "【原聲克隆】該 agent 房間有 外觀/原聲.mp3 就自動用本人原聲（VoxCPM），毋須傳任何參數；voice 寫「原聲」或 voxcpm 可強制；要關閉請在該 agent 的設定檔寫 MOK_TTS_ENGINE=edge。\n\n"
+            "【情緒加強｜D 版配方（主人實聽驗證）】三段：① 控制指令要「換」不要「加」——加在「語氣自然」後面實測等於無效（F0 起伏 0.49），必須換掉中性描述。② 情緒用「動作＋三個物理描述」寫：開心地笑着說，笑聲自然，語氣輕快上揚／傷心地哭着說，聲音哽咽、抽氣、鼻音重／生氣地大聲說，語氣急促、用力、音量提高／斷斷續續、喘着氣、說不下去地說／很累、大喘氣、氣促無力地說。③ 文本同步加標點與語氣詞（「哈哈哈！…」「嗚…」「你講多次！」）。工具已把 mood 對映到上述寫法：傳 mood=happy 等會自動換掉中性前綴。\n\n"
+            "【cfg 與重抽】cfg 預設 2.7（官方 1.0–3.0，可用 agent 設定 MOK_TTS_CFG 覆寫）：越大越服從指令、越小越貼近聲底。同一設定單次起伏可從 1.2 跳到 8.5，單次結果不可信——重要句子請生成 2–5 次再揀最滿意那條。\n\n"
             "【注意】文字建議少於 500 字，過長可能被平台限制；Web 版只回 URL，不能接收語音。"
         ),
         "parameters": {
@@ -105,11 +118,11 @@ PLUGIN_INFO = {
                 },
                 "voice": {
                     "type": "string",
-                    "description": "語音角色名稱（可選）。可用值：xiaoxiao（年輕女聲）、xiaoyi（小女孩）、yunxi（男聲）、cantonese（粵語）。預設為 xiaoxiao。"
+                    "description": "語音角色名稱（可選）。edge-tts 聲線：xiaoxiao（年輕女聲）、xiaoyi（小女孩）、yunxi（男聲）、cantonese（粵語）；寫「原聲」或 voxcpm 則改走本人原聲克隆。預設為 xiaoxiao。"
                 },
                 "mood": {
                     "type": "string",
-                    "description": "語氣（可選）。gentle（預設，溫柔安靜）、happy（輕快）、serious（慎重壓低）、excited（昂揚）、neutral（平鋪）。只調語速音高音量，不額外計費。",
+                    "description": "語氣（可選）。gentle（預設，溫柔安靜）、happy（輕快）、serious（慎重壓低）、excited（昂揚）、neutral（平鋪）。edge-tts 路線只調語速／音高／音量，不額外計費；原聲克隆路線會用此值換掉中性前綴、套用動作型情緒指令（happy 已實聽驗證；gentle／serious／excited 同形態未經耳朵驗證；neutral＝不介入）。",
                     "enum": ["gentle", "happy", "serious", "excited", "neutral"]
                 }
             },
@@ -270,6 +283,10 @@ def _resolve_mood(mood_name):
 # 未啟用的 agent 行為完全不變|2026-11-19 06:54:00 (香港)
 VOXCPM_BASE = "https://openbmb-voxcpm-demo.hf.space/gradio_api"
 CLONE_CTRL_DEFAULT = "語氣自然、有感情"
+# idx|D版配方（2026-12-07 主人實聽；E8404）|同一文本、同一 ctrl，cfg 2.0→2.7 明顯更有情緒。
+# 官方範圍 1.0–3.0：越大越服從指令、越小越貼近參考音；3.0 偶有掉回平讀，2.7 較穩。
+# 可用該 agent 設定檔 MOK_TTS_CFG 覆寫。
+CLONE_CFG_DEFAULT = 2.7
 _CLONE_REF_CACHE = {}   # agent -> (ref mtime, 伺服器上傳路徑)
 
 
@@ -302,20 +319,33 @@ def _clone_cfg(agent_name):
 # idx|主人指示（2026-11-21）|「房間有原聲就一定用原聲 + 情緒語氣」：
 # 由 opt-in 改為 opt-out —— 只要 外觀/原聲.mp3 存在就用原聲克隆，不必再寫
 # MOK_TTS_ENGINE=voxcpm；要關閉請在 .<agent> 寫 MOK_TTS_ENGINE=edge。
-# 同時把 mood 併進控制指令，令克隆也做出情緒變化（原本 ctrl 固定，等於無語氣）。
+# mood 不再併進控制指令：2026-12-07 實測情緒詞被長前綴稀釋，改由文本標點承載。
 # 失敗一律回退 edge-tts，並在回傳 engine 欄位誠實標示走哪條路。
 CLONE_OFF = ("edge", "off", "none", "false", "0", "關閉", "停用")
 CLONE_ON = ("voxcpm", "clone", "原聲")
+# idx|D版配方（2026-12-07 主人實聽；E8404）|情緒詞要被「換」上去，不是「加」上去：
+# 附加在「語氣自然、有感情」後面實測 F0 起伏只有 0.49（等於無效），因為兩句互相矛盾。
+# 有效形態＝「動作 ＋ 三個物理描述，用、分隔」，且不含「語氣自然」。
+# 只有 happy 經 A/B 實聽驗證（即 D 版的笑）；其餘同形態但未經耳朵驗證，可留空＝不介入。
 MOOD_CLONE_HINT = {
-    "gentle": "語氣溫柔、輕聲、帶關切",
-    "happy": "語氣明快、帶笑意",
-    "serious": "語氣慎重、放慢、壓低",
-    "excited": "語氣昂揚、有活力",
+    "gentle": "溫柔地輕聲說，語氣放軟、速度放慢、氣聲明顯",
+    "happy": "開心地笑着說，笑聲自然，語氣輕快上揚",
+    "serious": "認真低沉地說，語氣平穩、速度放慢、音量稍低",
+    "excited": "興奮高昂地說，語氣急促、音量提高、尾音上揚",
     "neutral": "",
 }
 
 
-def _resolve_clone(engine_name, agent_name, agent_config, mood=None):
+def _clone_cfg_value(raw=None):
+    """cfg 權重：越大越服從控制指令，越小越貼近參考音聲底（官方 1.0–3.0）。"""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        v = CLONE_CFG_DEFAULT
+    return min(3.0, max(1.0, v))
+
+
+def _resolve_clone(engine_name, agent_name, agent_config, mood=None, explicit_voice=None):
     """決定是否走原聲克隆。回 dict 表示要克隆；回 None 表示用 edge-tts。
 
     優先次序：顯式 engine 參數 > .<agent> 的 MOK_TTS_ENGINE > 有原聲即克隆。
@@ -328,6 +358,10 @@ def _resolve_clone(engine_name, agent_name, agent_config, mood=None):
         return None
     cfg = _clone_cfg(agent)
     eng = (engine_name or cfg.get("MOK_TTS_ENGINE") or "").strip().lower()
+    if not eng and (explicit_voice or "").strip() \
+            and explicit_voice.strip().lower() not in CLONE_ON:
+        # 呼叫方明確指定 edge 聲線 → 尊重它，唔搶去做原聲克隆
+        return None
     if eng in CLONE_OFF:
         return None
     ref = os.path.join(_mok_agent_dir(agent), "外觀", "原聲.mp3")
@@ -343,12 +377,14 @@ def _resolve_clone(engine_name, agent_name, agent_config, mood=None):
     ctrl = (cfg.get("MOK_TTS_CLONE_CTRL") or CLONE_CTRL_DEFAULT).strip()
     hint = MOOD_CLONE_HINT.get((mood or "").strip().lower(), "")
     if hint:
-        ctrl = "%s，%s" % (ctrl, hint)
+        # 保留語言／口音前綴（第一個逗號前），其餘中性描述由情緒動作取代
+        ctrl = "%s，%s" % (ctrl.split("，")[0].strip() or ctrl, hint)
     return {
         "agent": agent,
         "ref": ref,
         "prompt": prompt,
         "ctrl": ctrl,
+        "cfg": _clone_cfg_value(cfg.get("MOK_TTS_CFG")),
     }
 
 
@@ -380,7 +416,7 @@ def _clone_once(text, spec, out_path):
             "orig_name": "ref.wav",
             "meta": {"_type": "gradio.FileData"},
         }
-        payload = {"data": [text, spec["ctrl"], ref_data, bool(prompt), prompt, 2.0, False, False]}
+        payload = {"data": [text, spec["ctrl"], ref_data, bool(prompt), prompt, spec.get("cfg", CLONE_CFG_DEFAULT), False, False]}
         req = urllib.request.Request(
             VOXCPM_BASE + "/call/generate",
             data=json.dumps(payload).encode("utf-8"),
@@ -399,28 +435,61 @@ def _clone_once(text, spec, out_path):
                     chunk = json.loads(line[5:].strip())
                 except Exception:
                     continue
+                if isinstance(chunk, dict) and chunk.get("error"): _CLONE_REF_CACHE.pop(spec["agent"], None); logger.warning("[TTS] 克隆伺服器回報錯誤（參考音路徑可能失效，已清快取令下一輪重傳）：%s", str(chunk.get("error"))[:160]); return False  # 2026-11-24 語音總監：HF Space 會清 /tmp/gradio，舊 server_path 會回 This reference audio could not be read
                 if isinstance(chunk, list) and chunk and isinstance(chunk[0], dict) and chunk[0].get("url"):
                     audio_url = chunk[0]["url"]
                     break
         if not audio_url:
             return False
-        urllib.request.urlretrieve(audio_url, out_path)
+        if _audio_guard is not None:
+            if not _audio_guard.download(audio_url, out_path, timeout=180):
+                logger.warning("[TTS] 克隆下載超限或失敗，放棄本次克隆")
+                return False
+        else:
+            urllib.request.urlretrieve(audio_url, out_path)
         return os.path.exists(out_path) and os.path.getsize(out_path) > 100
     except Exception as e:
         logger.warning(f"[TTS] 原聲克隆失敗，回退 edge-tts: {e}")
         return False
 
 
-def _clone_generate(text, spec, out_path):
-    """對外入口：HF Space 偶爾回 complete 但無 url（實測 1/5），失敗重試兩次；
-    三次全失敗才回 False，由呼叫端回退 edge-tts。"""
+def _clone_generate(text, spec, out_path, attempts=3):
+    """對外入口：HF Space 偶爾回 complete 但無 url（實測 1/5），預設最多試 3 次；
+    全失敗才回 False，回退方式交由呼叫端決定。
+    attempts：本層最多嘗試次數（預設 3＝舊行為不變）；段級重試會傳 1，
+              避免「段重試 × 內層重試」疊乘成 9 次、把 HF 排隊時間拖爆。
+    |2026-11-24 語音總監：加 attempts 可選參數，舊呼叫端行為完全一致。"""
     import time
-    for attempt in range(3):
+    try:
+        n = int(attempts)
+    except Exception:
+        n = 3
+    n = max(1, min(n, 5))
+    for attempt in range(n):
         if _clone_once(text, spec, out_path):
             return True
-        if attempt < 2:
+        if attempt < n - 1:
             time.sleep(1.5 * (attempt + 1))
     return False
+
+
+def _seg_retry():
+    """單段克隆重試耗盡前的「額外」重試次數（0~3，預設 2 → 每段最多 3 次）。
+    |2026-11-24 語音總監：控制段內重試上限，全域可用 MOK_TTS_SEG_RETRY 調整。"""
+    try:
+        n = int(os.environ.get("MOK_TTS_SEG_RETRY", "") or 2)
+    except Exception:
+        n = 2
+    return max(0, min(n, 3))
+
+
+class _ChunkCloneError(RuntimeError):
+    """某一段克隆重試耗盡；攜帶段號與嘗試次數，供呼叫端改走 edge 切段。"""
+
+    def __init__(self, idx, attempts):
+        self.idx = idx
+        self.attempts = attempts
+        super().__init__("clone chunk %d failed after %d attempts" % (idx, attempts))
 
 
 def _tts_root():
@@ -463,6 +532,252 @@ def _publish_web_audio(mp3_path, chat_id=""):
     except Exception as e:
         logger.error(f"[TTS] 發佈 Web 語音失敗: {e}")
         return None
+
+
+# ---------- 長文切段（>120 字自動分段 ＋ 逐段 loudnorm ＋ 段間拼接）----------
+# idx|長文切段|edge-tts 與原聲克隆在超長文字會漏字／尾音被截，且整段響度不穩；
+# 改為依標點切成 <=MOK_TTS_CHUNK_MAX（預設 120）字小段，逐段生成、逐段 EBU R128
+# loudnorm，再用 ffmpeg 依序拼接（段間 MOK_TTS_CHUNK_GAP_MS，預設 150ms）。
+# 原則：<=120 字完全走原路徑（與舊版一致）；切段任一環節失敗即整段回退單段路徑，
+# 絕不出不了聲。全域可用 MOK_TTS_CHUNK_DISABLE=1 關閉。對外參數／回傳格式不變。
+# |2026-11-22 07:20:00 (香港)
+import re as _re
+import shutil as _shutil
+
+CHUNK_MAX_CHARS = 120
+CHUNK_GAP_MS = 150
+LOUDNORM_SPEC = "I=-16:TP=-1.5:LRA=11"
+_SENT_RE = _re.compile(r"[^。！？…；!?;\n]+[。！？…；!?;\n]*")
+_SOFT_CUT = "，、,：: "
+
+
+def _chunk_enabled():
+    """全域開關：MOK_TTS_CHUNK_DISABLE=1/true/yes/on 時完全回到舊行為。"""
+    v = (os.environ.get("MOK_TTS_CHUNK_DISABLE", "") or "").strip().lower()
+    return v not in ("1", "true", "yes", "on")
+
+
+def _chunk_max_chars():
+    try:
+        n = int(os.environ.get("MOK_TTS_CHUNK_MAX", "") or CHUNK_MAX_CHARS)
+    except Exception:
+        n = CHUNK_MAX_CHARS
+    return n if n >= 40 else CHUNK_MAX_CHARS
+
+
+def _chunk_gap_ms():
+    try:
+        n = int(os.environ.get("MOK_TTS_CHUNK_GAP_MS", "") or CHUNK_GAP_MS)
+    except Exception:
+        n = CHUNK_GAP_MS
+    return max(0, min(n, 1500))
+
+
+def _split_text(text, limit=None):
+    """依標點切段，每段 <=limit 字；優先強標點、其次弱標點、最後硬切。
+    唯一改動：換行視為停頓（前方無標點則補「，」），其餘只 trim 不改字。回傳 list。"""
+    limit = limit or _chunk_max_chars()
+    # 換行＝停頓：前方已有標點就保留該標點，否則補一個逗號，避免換行被靜靜吞掉
+    text = _re.sub(r"(?<![。！？…；，、!?;,])[\r\n]+", "，", (text or ""))
+    text = text.strip()
+    if not text:
+        return []
+    parts = []
+    for sent in _SENT_RE.findall(text):
+        s = sent.strip()
+        while s and len(s) > limit:
+            window = s[:limit]
+            cut = -1
+            for i in range(len(window) - 1, -1, -1):
+                if window[i] in _SOFT_CUT:
+                    cut = i + 1
+                    break
+            if cut < max(1, int(limit / 3)):
+                cut = limit
+            piece = s[:cut].strip()
+            if piece:
+                parts.append(piece)
+            s = s[cut:].strip()
+        if s:
+            parts.append(s)
+    chunks = []
+    for p in parts:
+        if not p:
+            continue
+        if chunks and len(chunks[-1]) + len(p) <= limit:
+            chunks[-1] += p
+        else:
+            chunks.append(p)
+    return chunks
+
+
+def _alimit():
+    """限幅門檻（線性振幅）：MOK_TTS_ALIMIT 可調，預設 0.72（約 -2.9 dBFS）。
+    客人若要嚴格 -1.5 dBTP，可調 0.6；要更響可調 0.8，但真峰值會貼近 0。"""
+    try:
+        v = float(os.environ.get("MOK_TTS_ALIMIT", "") or 0.72)
+    except Exception:
+        v = 0.72
+    return min(0.99, max(0.30, v))
+
+
+def _loudnorm_measure(src, spec=None):
+    """量一段音檔的 EBU R128 統計值；失敗回 None（絕不拋錯拖垮生成）。"""
+    import subprocess
+    import json as _json
+    spec = spec or (os.environ.get("MOK_TTS_LOUDNORM", "") or LOUDNORM_SPEC)
+    try:
+        out = subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-nostats", "-i", src,
+             "-af", "loudnorm=" + spec + ":print_format=json", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=180).stderr
+    except Exception:
+        return None
+    i = out.rfind("{")
+    j = out.rfind("}")
+    if i < 0 or j <= i:
+        return None
+    try:
+        d = _json.loads(out[i:j + 1])
+        return {
+            "I": float(d["input_i"]),
+            "TP": float(d["input_tp"]),
+            "LRA": float(d["input_lra"]),
+            "TH": float(d["input_thresh"]),
+            "offset": float(d.get("target_offset", 0.0) or 0.0),
+        }
+    except Exception:
+        return None
+
+
+def _ffmpeg_loudnorm(src, dst, spec=None):
+    """單段響度正規化（EBU R128，兩趟線性）＋硬限幅，輸出 24kHz 單聲道 16bit wav。
+
+    單趟動態模式在短片段上會誤判真峰值：實測 14 段拼接後 peak 達 +2.7 dBFS（爆音）。
+    故改為先量測、再用同一組 measured_* 以 linear=true 套用，最後一律加
+    alimiter(limit=0.72 ≈ -2.9 dBFS) 作硬保險；量測或線性套用失敗才退回單趟。
+    """
+    import subprocess
+    spec = spec or (os.environ.get("MOK_TTS_LOUDNORM", "") or LOUDNORM_SPEC)
+    guard = "alimiter=limit=%.2f:level=false" % _alimit()
+    m = _loudnorm_measure(src, spec)
+    if m and m["I"] > -70.0 and abs(m["TP"]) < 90.0:
+        measured = ("measured_I=%.2f:measured_TP=%.2f:measured_LRA=%.2f:"
+                    "measured_thresh=%.2f:offset=%.2f:linear=true"
+                    % (m["I"], m["TP"], m["LRA"], m["TH"], m["offset"]))
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src,
+               "-af", "loudnorm=" + spec + ":" + measured + "," + guard,
+               "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", dst]
+        try:
+            r = subprocess.run(cmd, capture_output=True, timeout=180)
+            if r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 1000:
+                return
+        except Exception:
+            pass
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src,
+         "-af", "loudnorm=" + spec + "," + guard, "-ar", "24000", "-ac", "1",
+         "-c:a", "pcm_s16le", dst],
+        check=True, capture_output=True, timeout=180)
+
+def _silence_wav(path, ms):
+    """產一段靜音 wav 作段間停頓；ms<=0 回 False（不加停頓）。"""
+    import subprocess
+    dur = max(0, int(ms)) / 1000.0
+    if dur <= 0:
+        return False
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+         "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+         "-t", "%.3f" % dur, "-c:a", "pcm_s16le", path],
+        check=True, capture_output=True, timeout=60)
+    return True
+
+
+def _concat_wavs(wavs, out_mp3, gap_ms=CHUNK_GAP_MS):
+    """依序拼接各段（段間插 gap_ms 靜音）→ 最終保險（增益修正＋限幅）→ mp3。
+
+    逐段 loudnorm 後再整體量一次：偏離 -16 LUFS 超過 0.3 dB 就線性修正，
+    並一律過 alimiter，確保拼接／mp3 編碼後真峰值不越界（防爆音）。
+    """
+    import subprocess
+    tmpdir = tempfile.mkdtemp(prefix="tts_concat_")
+    try:
+        gap = os.path.join(tmpdir, "gap.wav")
+        has_gap = _silence_wav(gap, gap_ms)
+        lines = []
+        for i, w in enumerate(wavs):
+            lines.append("file '%s'" % w)
+            if has_gap and i < len(wavs) - 1:
+                lines.append("file '%s'" % gap)
+        listfile = os.path.join(tmpdir, "list.txt")
+        joined = os.path.join(tmpdir, "joined.wav")
+        with open(listfile, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+             "-f", "concat", "-safe", "0", "-i", listfile,
+             "-c:a", "pcm_s16le", "-ar", "24000", "-ac", "1", joined],
+            check=True, capture_output=True, timeout=300)
+        chain = []
+        m = _loudnorm_measure(joined)
+        if m and m["I"] > -70.0:
+            gain = -16.0 - m["I"]
+            if abs(gain) > 0.3:
+                chain.append("volume=%.2fdB" % gain)
+        chain.append("alimiter=limit=%.2f:level=false" % _alimit())
+        subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", joined,
+             "-af", ",".join(chain), "-c:a", "libmp3lame", "-b:a", "64k",
+             "-ar", "24000", "-ac", "1", out_mp3],
+            check=True, capture_output=True, timeout=300)
+    finally:
+        _shutil.rmtree(tmpdir, ignore_errors=True)
+
+async def _synth_long(chunks, voice, prosody, out_path, clone_spec=None, gap_ms=None):
+    """分段生成 -> 逐段 loudnorm -> 拼接。
+    克隆段失敗只重試該段（_seg_retry），耗盡則 raise _ChunkCloneError，
+    由呼叫端改走 edge 切段；非克隆失敗仍 raise 一般例外。
+    |2026-11-24 語音總監：不再因單段失敗而讓呼叫端把整條重做成單段。"""
+    import time
+    gap_ms = _chunk_gap_ms() if gap_ms is None else gap_ms
+    tmpdir = tempfile.mkdtemp(prefix="tts_chunk_")
+    try:
+        wavs = []
+        for i, ch in enumerate(chunks):
+            seg = os.path.join(tmpdir, "seg%03d.mp3" % i)
+            if clone_spec:
+                # 2026-11-24 語音總監：只重試「這一段」（預設最多 3 次），
+                # 內層每次只試 1 次，避免 3×3 疊乘；耗盡才丟段級例外。
+                _tries = _seg_retry() + 1
+                _ok = False
+                for _t in range(_tries):
+                    if _clone_generate(ch, clone_spec, seg, attempts=1):
+                        _ok = True
+                        break
+                    if _t < _tries - 1:
+                        logger.info("[TTS] 第 %d 段克隆失敗，重試該段（已試 %d/%d 次）",
+                                    i, _t + 1, _tries)
+                        time.sleep(0.8 * (_t + 1))
+                if not _ok:
+                    raise _ChunkCloneError(i, _tries)
+            else:
+                communicate = edge_tts.Communicate(
+                    ch, voice,
+                    rate=prosody["rate"], pitch=prosody["pitch"], volume=prosody["volume"],
+                )
+                await communicate.save(seg)
+            if not os.path.exists(seg) or os.path.getsize(seg) < 200:
+                raise RuntimeError("chunk %d empty" % i)
+            wav = os.path.join(tmpdir, "norm%03d.wav" % i)
+            _ffmpeg_loudnorm(seg, wav)
+            wavs.append(wav)
+        if not wavs:
+            raise RuntimeError("no chunk generated")
+        _concat_wavs(wavs, out_path, gap_ms=gap_ms)
+        return len(wavs)
+    finally:
+        _shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
@@ -570,18 +885,56 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
 
         # idx|原聲克隆|先試該 agent 的原聲克隆；任何失敗一律回退 edge-tts，
         # 絕不因克隆失敗而令回覆沒聲音|2026-11-19 06:56:00 (香港)
-        clone_spec = _resolve_clone(engine_name, agent_name, agent_config, mood)
-        cloned = bool(clone_spec) and _clone_generate(text, clone_spec, mp3_path)
+        clone_spec = _resolve_clone(engine_name, agent_name, agent_config, mood,
+                                    explicit_voice=voice_name)
+        cloned = False
+        chunk_n = 0
+        _limit = _chunk_max_chars()
+        if _chunk_enabled() and len(text) > _limit:
+            _chunks = _split_text(text, _limit)
+            if len(_chunks) > 1:
+                try:
+                    chunk_n = await _synth_long(
+                        _chunks, voice, prosody, mp3_path,
+                        clone_spec=clone_spec, gap_ms=_chunk_gap_ms())
+                    cloned = bool(clone_spec)
+                    logger.info(
+                        "[TTS] 長文切段完成: chunks=%s limit=%s gap_ms=%s clone=%s size=%s",
+                        chunk_n, _limit, _chunk_gap_ms(), bool(clone_spec),
+                        os.path.getsize(mp3_path))
+                except _ChunkCloneError as e:
+                    # 2026-11-24 語音總監：某段重試耗盡 → 該條改走 edge-tts「切段」
+                    # （仍然分段、不漏字、全條同一把聲），絕不整條回退單段。
+                    logger.warning(
+                        "[TTS] 第 %s 段克隆重試 %s 次仍失敗，改走 edge-tts 切段（不整條回退單段）",
+                        e.idx, e.attempts)
+                    try:
+                        chunk_n = await _synth_long(
+                            _chunks, voice, prosody, mp3_path,
+                            clone_spec=None, gap_ms=_chunk_gap_ms())
+                        cloned = False
+                        logger.info("[TTS] edge 切段替代完成: chunks=%s size=%s",
+                                    chunk_n, os.path.getsize(mp3_path))
+                    except Exception as e2:
+                        logger.warning("[TTS] edge 切段亦失敗，最後才回退單段：%s", e2)
+                        chunk_n = 0
+                        cloned = False
+                except Exception as e:
+                    logger.warning("[TTS] 切段合成失敗，回退單段路徑：%s", e)
+                    chunk_n = 0
+                    cloned = False
+        if chunk_n <= 1:
+            cloned = bool(clone_spec) and _clone_generate(text, clone_spec, mp3_path)
+            if not cloned:
+                # 使用 edge-tts 生成（idx|語氣版|把 mood 的 rate/pitch/volume 真正傳入 Communicate|2026-11-19 00:46:00 (香港)）
+                communicate = edge_tts.Communicate(
+                    text, voice,
+                    rate=prosody["rate"], pitch=prosody["pitch"], volume=prosody["volume"],
+                )
+                await communicate.save(mp3_path)
         engine_label = ("voxcpm-clone:" + clone_spec["agent"]) if cloned else "edge"
         if cloned:
             logger.info(f"[TTS] 原聲克隆完成: agent={clone_spec['agent']} size={os.path.getsize(mp3_path)}")
-        else:
-            # 使用 edge-tts 生成（idx|語氣版|把 mood 的 rate/pitch/volume 真正傳入 Communicate|2026-11-19 00:46:00 (香港)）
-            communicate = edge_tts.Communicate(
-                text, voice,
-                rate=prosody["rate"], pitch=prosody["pitch"], volume=prosody["volume"],
-            )
-            await communicate.save(mp3_path)
 
         file_size = os.path.getsize(mp3_path)
         logger.info(f"[TTS] 語音生成完成: size={file_size} bytes")
@@ -591,6 +944,23 @@ async def handle_tts(args, chat_id="web", agent_config=None, platform=None):
                 "success": False,
                 "error": "語音生成失敗：檔案大小為 0。"
             }, ensure_ascii=False)
+
+        # 單檔大小上限護欄（2026-12-07 主人批准）：超限即中止，不發送、不發佈
+        if _audio_guard is not None:
+            _chk = _audio_guard.check(mp3_path, "tts_output")
+            if not _chk.get("ok", True):
+                try:
+                    os.remove(mp3_path)
+                except Exception:
+                    pass
+                logger.error("[TTS] 超限中止 size_mb=%s limit_mb=%s",
+                             _chk.get("size_mb"), _chk.get("limit_mb"))
+                return json.dumps({
+                    "success": False,
+                    "error": "語音檔案超過上限（%sMB > %sMB），已自動停止。請分段生成。" % (
+                        _chk.get("size_mb"), _chk.get("limit_mb")),
+                    "error_type": "audio_too_large"
+                }, ensure_ascii=False)
 
         # 計量：按字數記帳（單點覆蓋 web 與 telegram 兩條路徑）
         _record_tts_usage(len(text), voice)

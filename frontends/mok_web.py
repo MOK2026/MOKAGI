@@ -1281,8 +1281,9 @@ def _start_sse_chat_session(data):
                     try:
                         if event.get("type") == "done":
                             import girl_gate
-                            _fr = (accumulated_reply or event.get("final_reply") or event.get("content") or "")
-                            _g = girl_gate.check(user_msg, _fr, agent_name)
+                            _fr = (event.get("final_reply") or accumulated_reply or event.get("content") or "")
+                            # L5 拒答包底：已由不審查模型接手時，不再彈 vast girl 確認（該輪已重寫）
+                            _g = None if event.get("backstop") else girl_gate.check(user_msg, _fr, agent_name)
                             if _g and _g.get("needs_girl"):
                                 girl_gate.save_pending(str(user_id), user_text=user_msg)
                                 if _g.get("auto"):
@@ -2563,6 +2564,22 @@ def _rpt_not_modified(etag, mtime):
     return False
 
 
+# [idx|2026-12-06 19:45(HK)|主人裁示方案A：報告媒體改由 nginx 轉送]
+#   症狀：影片「下載 1 秒完，播放卻要等很久、播一秒又斷」。
+#   根因：Werkzeug 對每個回應都送 Connection: close（serving.py 明文寫死），
+#         播放器一秒發幾十個 Range 請求＝幾十次 TCP 握手，而下載只需一條連線跑到尾。
+#   做法：驗權照舊（/report 的登入與方案判定在 before_request 的報告閘已完成），
+#         放行後改回 X-Accel-Redirect，由 nginx 對外送位元組（keep-alive + Range）。
+#   安全：nginx 端 location 帶 internal，外部無法直取；nginx 進程讀不到 agent 目錄，
+#         故實際檔案由其後的 127.0.0.1:5299（以 ubuntu 身分、只讀、白名單）供給。
+#   回滾：刪除 frontends/report_media_accel.on 即恢復原本 send_from_directory，毋須改碼。
+_RPT_MEDIA_EXTS = frozenset((
+    '.mp4', '.webm', '.m4v', '.mov', '.mkv',
+    '.mp3', '.ogg', '.m4a', '.wav', '.aac', '.opus', '.flac',
+))
+_RPT_ACCEL_FLAG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'report_media_accel.on')
+
+
 @app.route('/report/<agent>/<path:filename>')
 def report_files(agent, filename):
     """提供 Agent jobs/ 目錄下的工作報告（防路徑穿越；HTML 自動注入全站追蹤碼）"""
@@ -2597,6 +2614,19 @@ def report_files(agent, filename):
                 return _rr
         except Exception:
             pass
+    # idx|2026-12-06 19:45(HK)：媒體（影片／音頻）交 nginx 轉送；開關檔不在即走原路徑
+    if _e in _RPT_MEDIA_EXTS and os.path.isfile(_RPT_ACCEL_FLAG):
+        try:
+            from urllib.parse import quote as _q
+            import mimetypes as _mt
+            _rel = os.path.relpath(full, jobs_real).replace(os.sep, '/')
+            _ar = Response(status=200)
+            _ar.headers['X-Accel-Redirect'] = '/__mokmedia/%s/jobs/%s' % (_q(agent, safe=''), _q(_rel, safe='/'))
+            _ar.headers['Content-Type'] = _mt.guess_type(full)[0] or 'application/octet-stream'
+            _ar.headers['Cache-Control'] = 'public, max-age=86400'
+            return _ar
+        except Exception:
+            pass   # 任何意外即退回下面原本的 send_from_directory，不讓媒體 500
     _r = send_from_directory(jobs_dir, filename); _r.headers['Cache-Control'] = ('public, max-age=86400' if _e in ('.webp', '.png', '.jpg', '.jpeg', '.gif', '.moc3', '.mp3', '.ogg', '.mp4', '.webm', '.wasm') else _r.headers.get('Cache-Control', 'no-cache')); return _r
 
 # ================= P3A 自管收款後台 API 反向代理（工作區同源 → 本機 127.0.0.1:5120） =================

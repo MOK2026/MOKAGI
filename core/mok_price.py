@@ -15,7 +15,7 @@ mok_price.py - MOKAGI 統一計費配置（唯一真源）
                  或 fetch('/api/price') 動態獲取
 
 計費規則：
-    - 所有 AI 功能統一收費：HK$68 / 百萬 token
+    - 所有 AI 功能統一收費：HK$68 / 百萬 詞元
     - ai agent（人工智能助手）另收一次性安裝費：HK$5,000
     - 開發者（開源版）：完全免費
 """
@@ -24,6 +24,9 @@ mok_price.py - MOKAGI 統一計費配置（唯一真源）
 MOKAGI_CURRENCY = "HKD"                 # 貨幣
 MOKAGI_PRICE_HKD_PER_MILLION = 68       # 使用費：HK$68 / 百萬 token（所有 AI 功能統一收費）
 MOKAGI_SETUP_FEE_HKD = 5000             # 一次性安裝費：HK$5,000（ai agent 版）
+MOKAGI_UNIT_NAME = "詞元"                # 計量單位名（2026-11-22 主人定案：全系統統一「詞元」）
+MOKAGI_UNIT_SYMBOL = "詞元"              # 單位符號（中文單位無縮寫，與全名一致）
+MOKAGI_UNIT_DEFINITION = "1 詞元 = 一次已記帳、且可回溯至具名決策者的最小執行配額（舊制 1 詞元 ≡ 1 token）"
 MOKAGI_GITHUB = "https://github.com/MOK2026/MOKAGI"  # 開源倉庫（開發者免費）
 # =========================================
 
@@ -39,8 +42,8 @@ def cost_for_tokens(tokens: float) -> float:
 
 
 def display_per_million() -> str:
-    """顯示用：如 'HK$68 / 百萬 token'"""
-    return f"{MOKAGI_CURRENCY}${MOKAGI_PRICE_HKD_PER_MILLION} / 百萬 token"
+    """顯示用：如 'HK$68 / 百萬 詞元'"""
+    return f"{MOKAGI_CURRENCY}${MOKAGI_PRICE_HKD_PER_MILLION} / 百萬 {MOKAGI_UNIT_NAME}"
 
 
 def display_setup_fee() -> str:
@@ -56,6 +59,11 @@ def to_dict() -> dict:
         "price_per_token": price_per_token(),
         "setup_fee": MOKAGI_SETUP_FEE_HKD,
         "github": MOKAGI_GITHUB,
+        "unit": {
+            "name": MOKAGI_UNIT_NAME,
+            "symbol": MOKAGI_UNIT_SYMBOL,
+            "definition": MOKAGI_UNIT_DEFINITION,
+        },
         "display": {
             "per_million": display_per_million(),
             "setup_fee": display_setup_fee(),

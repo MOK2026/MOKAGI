@@ -496,7 +496,7 @@ PAGE_CSS = """
 
 
 def _page(title, inner):
-    return ('<!doctype html><html><head><meta charset="utf-8"><title>%s</title>%s</head><body>'
+    return ('<!doctype html><html><head><meta charset="utf-8"><title>%s</title>%s<link rel="stylesheet" href="/static/member-theme.css?v=20261206"></head><body>'
             '<div class="card">%s</div></body></html>' % (title, PAGE_CSS, inner))
 
 

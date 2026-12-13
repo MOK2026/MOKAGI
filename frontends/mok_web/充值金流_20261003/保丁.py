@@ -212,6 +212,8 @@ DEFAULT_SETTINGS = {
     'order_ttl_min': '120',
     'usdc_network': 'Base (eip155:8453)',
     'usdc_withdraw_fee': '0.2',   # 2026-10-19 Base 提幣手續費（USDC）
+    'btc_withdraw_fee': '',       # 2026-10-22 BTC 提幣手續費（BTC）；留空＝未知（付款頁只提示依幣安顯示為準）
+    'fps_name':      '',          # 2026-10-22 轉數快收款人姓名（選填；客人核對用）
 
 }
 
@@ -412,8 +414,8 @@ def _paid_sync(username):
             conn.execute('UPDATE users SET vip_eligible=1 WHERE username=?', (str(username),))
             conn.execute("UPDATE users SET plan = CASE WHEN EXISTS "
                          "(SELECT 1 FROM member_vip_grandfather g WHERE g.username=users.username) "
-                         "THEN 'vip' WHEN vip_eligible=1 AND balance_tokens>0 THEN 'vip' ELSE 'pro' END "
-                         "WHERE plan IN ('pro','vip') AND username=?", (str(username),))
+                         "THEN 'vip' WHEN vip_eligible=1 AND COALESCE(paid_balance,0)>=0 THEN 'vip' ELSE 'pro' END "
+                         "WHERE plan IN ('free','pro','vip') AND username=?", (str(username),))
             conn.commit()
     except Exception as _e:
         print('[金流] 等級同步失敗: %s' % _e)
@@ -434,7 +436,8 @@ def credit_tokens(username, tokens, reason, order_no='', idem_key=None, meta='')
         row = conn.execute('SELECT balance_tokens FROM users WHERE username=?', (username,)).fetchone()
         if row is None:
             return False, 'no_such_user', None
-        conn.execute('UPDATE users SET balance_tokens = balance_tokens + ? WHERE username=?',
+        # ★ token女 2026-10-24：入帳一律入「付費賢戶」(paid)，不污染每月免費額度。
+        conn.execute('UPDATE users SET paid_balance = COALESCE(paid_balance,0) + ? WHERE username=?',
                      (tokens, username))
         bal = int(conn.execute('SELECT balance_tokens FROM users WHERE username=?',
                                (username,)).fetchone()['balance_tokens'])
@@ -1054,13 +1057,23 @@ function show(id, on){ document.getElementById(id).style.display = on ? "block" 
 
 function createOrder(){
   const btn = document.getElementById("mk"); btn.disabled = true;
+  var _s = window.__MOK_STORE__ || null;
+  if (_s && window.__MOK_STORE_NO__){
+    btn.disabled = false;
+    alert("此頁已產生訂單 " + window.__MOK_STORE_NO__ + "，請直接依下方資料付款；如需重新下單，請回商店重新結賬。");
+    return;
+  }
+  var _body = {channel: curCh, hkd: curHkd};
+  if (_s){ _body.items = _s.items || ""; _body.months = _s.months || 1; _body.note = _s.note || ""; }
   fetch(API + "/order", {method:"POST", headers:{"Content-Type":"application/json"},
-    body: JSON.stringify({channel: curCh, hkd: curHkd})})
+    body: JSON.stringify(_body)})
   .then(function(r){ return r.json(); })
   .then(function(j){
     btn.disabled = false;
     if (!j.ok){ alert("建立失敗：" + (j.error||"未知錯誤")); return; }
-    curOrder = j.order; renderOrder();
+    curOrder = j.order;
+    if (_s && curOrder && curOrder.order_no){ window.__MOK_STORE_NO__ = curOrder.order_no; }
+    renderOrder();
   }).catch(function(e){ btn.disabled = false; alert("錯誤：" + e); });
 }
 
@@ -1068,7 +1081,11 @@ function renderOrder(){
   const o = curOrder, c = CH[o.channel];
   let h = '<h2>訂單 ' + o.order_no + '</h2>';
   h += '<div class="kv"><div class="k">付款渠道</div><div>' + c.icon + " " + c.name + '</div></div>';
-  if (o.pay_address){
+  const _isCrypto = (o.channel === 'usdc' || o.channel === 'btc');
+  const _ccy = (o.channel === 'btc') ? 'BTC' : 'USDC';
+  // 2026-10-22 修正：原本只判斷 o.pay_address 有值，FPS 的收款號碼 64071181 一樣有值，
+  // 於是「轉數快 FPS」訂單錯彈幣安 5 步。現按渠道類型分流，法幣走下面獨立的 FPS 區塊。
+  if (o.pay_address && _isCrypto){
     // ── 掃碼付款區（2026-10-19）：大 QR → 幣安 App 一掃即填地址，唔使手打 ──
     h += '<div class="qrbox">';
     if (o.qr_addr) h += '<img class="qrb" src="' + o.qr_addr + '" width="216" height="216" alt="收款 QR">';
@@ -1083,19 +1100,45 @@ function renderOrder(){
        + '<li>資產 → ' + (o.channel === 'usdc' ? 'USDC' : 'BTC') + ' → 提幣</li>'
        + '<li>網絡：<b>' + (o.channel === 'usdc' ? 'Base（唯一正確，揀錯＝錢會消失）' : 'Bitcoin（BTC）') + '</b></li>'
        + '<li>地址欄貼上上面「複製地址」嘅地址（手動貼最穩；掃碼常因新地址冷靜期或網絡未揀而失敗）</li>'
-       + '<li>數量：<b>' + (o.withdraw_total || o.pay_amount) + '</b> USDC'
-       + '（＝應付 ' + o.pay_amount + ' ＋ 提幣手續費 ' + (o.withdraw_fee || 0) + '；手續費由打入金額扣，所以到帳剛好 ' + o.pay_amount + '。多打少打都會配對失敗）</li>'
+       + '<li>數量：<b>' + (o.withdraw_total || o.pay_amount) + '</b> ' + _ccy
+       + (o.channel === 'usdc'
+            ? '（＝應付 ' + o.pay_amount + ' ＋ 提幣手續費 ' + (o.withdraw_fee || 0) + '；手續費由打入金額扣，所以到帳剛好 ' + o.pay_amount + '。多打少打都會配對失敗）'
+            : (o.withdraw_fee
+                ? '（＝應付 ' + o.pay_amount + ' ＋ 提幣手續費 ' + o.withdraw_fee + ' BTC）'
+                : '（手續費以幣安提幣頁顯示為準，會由打入金額中扣；請確認幣安顯示的「到帳數量」等於此數，若手續費另計請自行加上，否則到帳不足會配對失敗）'))
+       + '</li>'
        + '<li>提交後約 1 至 3 分鐘會自動入帳；超過 10 分鐘仍未入帳，才複製 TxID 回此頁提交</li>'
        + '</ol></div>';
     if (o.channel === 'btc') h += '<div class="note">⚠️ 此地址僅供本訂單使用，請勿存入其他款項；請按上方顯示的 BTC 金額轉帳（多付不退、少付需人工補處理）。</div>';
     if (o.channel === 'usdc') h += '<div class="note">⚠️ USDC 只認 <b>Base</b> 網絡（揀錯＝錢永久消失）。幣安 App 提幣手續費 0.2 USDC 係由你打入嘅金額扣，所以「數量」要打上面計好嘅總數；打少 0.2 系統會配對唔到。</div>';
   }
+  if (o.pay_address && !_isCrypto){
+    // ── 法幣渠道（轉數快 FPS）：只出轉帳資料，全程不出現幣安／加密貨幣／網絡字樣 ──
+    //    2026-10-22 新增：FPS 客人用銀行 App 轉帳，講幣安 5 步係錯訊息（admin 2026-10-22 指出）。
+    const _fiatNum = String(o.pay_amount).replace('HK$', '').replace(/,/g, '').trim();
+    const _fiatName = (c && c.name) ? c.name : '轉數快 FPS';
+    h += '<div class="kv"><div class="k">應付金額（請用下面按鈕複製，唔好自己四捨五入）</div>'
+       + '<div class="v amt">' + o.pay_amount + '</div></div>';
+    h += '<button class="btn ghost" onclick="copyTxt(&#39;' + _fiatNum + '&#39;)">📋 一鍵複製金額</button> ';
+    h += '<div class="kv"><div class="k">' + _fiatName + ' 收款號碼</div><div class="v">' + o.pay_address + '</div></div>';
+    h += '<button class="btn ghost" onclick="copyTxt(&#39;' + o.pay_address + '&#39;)">📋 複製收款號碼</button> ';
+    if (o.pay_name) h += '<div class="kv"><div class="k">收款人姓名</div><div class="v">' + o.pay_name + '</div></div>';
+    h += '<div class="steps"><b>' + _fiatName + ' 付款 4 步</b><ol>'
+       + '<li>打開你的銀行 App → 選「轉數快 FPS」→ 轉賬</li>'
+       + '<li>收款人：貼上號碼 <b>' + o.pay_address + '</b>' + (o.pay_name ? '（' + o.pay_name + '）' : '') + '</li>'
+       + '<li>金額：<b>' + o.pay_amount + '</b>（請勿自行加減）</li>'
+       + '<li>備註／附註填 <b>' + o.order_no + '</b>，完成後截圖回此頁上傳收據</li>'
+       + '</ol></div>';
+    h += '<div class="note">✅ 這是<b>港幣轉數快</b>付款：打開銀行 App 轉賬即可，不需要幣安，亦不需要任何加密貨幣。</div>';
+  }
   h += '<div class="kv"><div class="k">備註 / 訂單號（轉帳時請填）</div><div class="v">' + o.pay_memo + '</div></div>';
   if (o.qr && !o.qr_addr){
     // ── QR 圖渠道（支付寶／微信／幣安 Pay）：金額必須自己顯示，客人才知要付幾多 ──
-    const _amtTxt = (o.pay_coin && o.pay_coin !== 'HKD') ? (o.pay_amount + ' ' + o.pay_coin) : ('HK$' + o.pay_amount);
+    const _amtRaw = String(o.pay_amount == null ? '' : o.pay_amount).split('HK$').join('').trim();
+    const _amtNum = _amtRaw.split(',').join('');
+    const _amtTxt = (!o.pay_coin || o.pay_coin === 'HKD') ? ('HK$' + _amtRaw) : (_amtRaw + ' ' + o.pay_coin);
     h += '<div class="kv"><div class="k">應付金額（請用下面按鈕複製，唔好自己四捨五入）</div><div class="v amt">' + _amtTxt + '</div></div>';
-    h += '<button class="btn ghost" onclick="copyTxt(\\'' + o.pay_amount + '\\')">📋 一鍵複製金額</button> ';
+    h += '<button class="btn ghost" onclick="copyTxt(\\'' + _amtNum + '\\')">📋 一鍵複製金額</button> ';
     if (o.channel === 'binance_pay'){
       if (o.pay_net) h += '<div class="note">收款網絡：' + o.pay_net + '（揀錯網絡＝錢會消失）</div>';
       h += '<div class="steps"><b>幣安 App 付款 5 步</b><ol>'
@@ -1287,6 +1330,8 @@ _SET_KEYS = [('usdc_address', 'USDC 收款地址（Base 主網）'),
              ('btc_pool_target', 'BTC 預派生池水位（個）'),
              ('btc_min_conf', 'BTC 自動入帳確認數（0 = 0-conf）'),
              ('fps_id', '轉數快 FPS（電話/ID）'),
+             ('fps_name', '轉數快收款人姓名（選填；客人核對用，留空不顯示）'),
+             ('btc_withdraw_fee', 'BTC 提幣手續費（BTC；留空＝未知，付款頁只提示依幣安顯示為準）'),
              ('binance_pay_cur', '幣安 Pay 收款幣種（HKD / USDT / USDC）'),
              ('binance_pay_rate', '幣安 Pay：1 USDT/USDC = ? HK$（只計穩定幣收款）'),
              ('binance_pay_net', '幣安 Pay 收款網絡提示（例：BSC / TRC20；可留空）'),
@@ -1442,6 +1487,21 @@ if app is not None:
         order['qr'] = qr_pay or qr_addr or qr
         order['qr_addr'] = qr_addr
         order['qr_pay'] = qr_pay
+        # ── 2026-10-22：渠道別付款說明所需的欄位（修 FPS 錯彈幣安 5 步）────────
+        order['is_crypto'] = order['channel'] in ('usdc', 'btc')
+        if order['channel'] == 'fps':
+            # 收款人姓名：客人在銀行 App 核對用；後台未填則不顯示（不會顯示空欄）
+            order['pay_name'] = _sget('fps_name') or ''
+        elif order['channel'] == 'btc':
+            # BTC 提幣手續費同樣由「打入金額」扣。只認後台設定：
+            # 未設定（留空）＝未知 → 前端不改數量，只提示「以幣安顯示為準」，唔硬編一個錯數字害客人多付。
+            _bfee = _sfloat('btc_withdraw_fee', 0.0)
+            if _bfee > 0:
+                order['withdraw_fee'] = _bfee
+                try:
+                    order['withdraw_total'] = '%.8f' % (float(order['pay_amount']) + _bfee)
+                except Exception:
+                    pass
         if order['channel'] == 'binance_pay':
             # 幣種／網絡只作前端顯示，不落 DB（避免日後改設定與舊單顯示不一致）
             order['pay_coin'] = (_sget('binance_pay_cur') or 'HKD').strip().upper()
@@ -1462,6 +1522,8 @@ if app is not None:
         o = get_order(order_no)
         if not o or (o['username'] != u and not _is_admin()):
             return jsonify({'ok': False, 'error': '找不到訂單'})
+        if o.get('channel') == 'fps':
+            o['pay_name'] = _sget('fps_name') or ''
         return jsonify({'ok': True, 'order': o})
 
     @app.route(A_RC + '/crypto/submit', methods=['POST'])

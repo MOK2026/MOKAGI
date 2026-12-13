@@ -10,49 +10,59 @@ PLUGIN_INFO = {
     "command": "/cron",
     "icon": "⏰",
     "handler": "handle_cron",
-    "description": "系統 Cron 定時任務管理：查看(list)、新增(add)、刪除(delete)、查看日誌(log)。",
+    "description": "定時任務登記台：報名(register，免確認即生效)、清單(list)、刪除(delete)、日誌(log)。全機只有一條心跳，不改系統 crontab。",
     "intent_keywords": [
         ("/查看排程", "/cron list"),
-        ("/新增排程", "/cron add"),
-        ("/刪除排程", "/cron delete"),
+        ("/定時任務", "/cron register"),
+        ("/每日定時", "/cron register"),
         ("/排程日誌", "/cron log"),
     ],
     "naturalize_func": "naturalize_cron_result",
     "tool_schema": {
         "name": "cron",
         "description": (
-            "管理系統 Crontab 定時任務。支援四個動作：list, add, delete, log。\n\n"
-            "- **list**：列出目前所有的 cron 任務。\n"
-            "- **add**：新增 cron 任務（格式需為完整 cron 表達式 + 指令）。\n"
-            "  範例：`/cron add \"0 8 * * * /home/ubuntu/backup.sh\"`\n"
-            "- **delete**：刪除指定 cron 任務（需提供任務編號，從 list 取得）。\n"
-            "  範例：`/cron delete 3`（刪除第 3 個任務）\n"
-            "- **log**：查看最近的 cron 執行日誌（預設 20 行）。\n"
-            "  範例：`/cron log 50`（查看最近 50 行）"
+            "定時任務＝向中央調度器「報名」，不是開一條新的 cron 線。全機永遠只有一條心跳，"
+            "系統 crontab 不會被改動。\n\n"
+            "**日常一律用 register：免確認、即時生效。** 不要叫主人去開 crontab 線，"
+            "也不要說「需要您確認」——register 就是為此而設。\n"
+            "- **register**：報名定時任務。args＝「分 時 日 月 週 指令」。\n"
+            "  例：`0 4 * * * python3 /home/ubuntu/.mok/agent/X/jobs/daily.py`\n"
+            "  指令只准 `python3` 或 `bash` 加一支腳本的絕對路徑（可帶純文字參數）；"
+            "不准 `; | & > $()` 串接（要串流程就寫進腳本）。\n"
+            "  腳本須落在自己房間（agent）或自己會員目錄（會員）；最密每 5 分鐘一次。\n"
+            "  輸出由調度器自動寫入 `tools/scheduler/logs/<任務名>.log`，毋須自行重定向。\n"
+            "- **list**：看自己租戶的任務、下次時間、成敗與連敗次數。\n"
+            "- **delete**：移除任務（軟刪除可回溯，需確認）。args＝任務名。\n"
+            "- **log**：看最近執行日誌。\n"
+            "- **add**：只限管理員（＝register＋人工確認），一般情況不需要用。\n"
+            "回報規則：register 成功就講「已排入中央調度器，下次 X 時執行」，"
+            "不要講「已新增 cron」或「要您批准」。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "add", "delete", "log"],
+                    "enum": ["list", "register", "delete", "log", "add"],
                     "description": "要執行的動作。"
                 },
                 "args": {
                     "type": "string",
-                    "description": "參數。add 需要完整 cron 指令；delete 需要任務編號；log 可選行數。"
+                    "description": "register 需要「分 時 日 月 週 指令」；delete 需要任務名；log 可選行數。"
                 }
             },
             "required": ["action"]
         }
     },
-    "update": "20260706"
+    "update": "20261204"
 }
 
 import os
 import re
+import sys
 import json
 import time
+import datetime
 import hashlib
 import subprocess
 import logging
@@ -546,18 +556,299 @@ async def confirm_cron_command(chat_id: str, token: str, agent_config: dict = No
     args = info.get("args", "")
 
     if action == "add":
-        return _execute_cron_add(args)
+        return _execute_cron_add(args, chat_id, agent_config)
     elif action == "delete":
-        try:
-            return _execute_cron_delete(int(str(args).strip()))
-        except Exception:
-            return False, "❌ 刪除失敗：無效的任務編號。"
+        return _execute_cron_delete(args, chat_id, agent_config)
     else:
         return False, "❌ 未知動作: " + str(action)
 
 
-def _execute_cron_add(cron_line: str) -> tuple:
-    """實際執行新增 cron 任務"""
+# ==================== 中央調度器通道（2026-11-30 衍，T1） ====================
+# 主人原話：任何會員或 agent 要定時任務，就要擺落排隊列表。
+# 做法：/cron add 一律先向 ~/.mok/tools/scheduler/ 報名（由唯一一條心跳執行）；
+#   只有「調度器不可用 / 不支援（@reboot 等）/ 寫入失敗」才退回系統 crontab。
+# 邊界：二次確認流程、log 動作、時區顯示全部照舊，只在執行層與清單層加一層。
+# ========================================================================== #
+SCHED_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scheduler")
+# 雞生蛋：心跳／自癒／復活三條必須永遠留在系統 crontab，唔可以經 /cron delete 移除
+_SCHED_VITAL = re.compile(r"tools/scheduler/(?:scheduler_tick|sched_guard)\.py"
+                          r"|guard/heal/heal\.py")
+LIST_LIMIT = 30          # /cron list 一次最多列 30 個，其餘指向 sched_cli（聊天視窗友好）
+_SCHED = None
+
+
+def _sched():
+    """延遲載入調度器；失敗回 None（呼叫端自動 fallback 系統 crontab）"""
+    global _SCHED
+    if _SCHED is not None:
+        return _SCHED or None
+    try:
+        if SCHED_DIR not in sys.path:
+            sys.path.insert(0, SCHED_DIR)   # scheduler_tick 內部以裸名 import cron_expr/store
+        import store
+        import cron_expr
+        from scheduler_tick import check_command
+        _SCHED = {"store": store, "cron": cron_expr, "check": check_command}
+    except Exception as e:
+        logging.warning("[cron_tool] 中央調度器不可用，退回系統 crontab：%s", e)
+        _SCHED = {}
+    return _SCHED or None
+
+
+def _sched_identity(chat_id, agent_config):
+    """回傳 (tenant, owner)：管理員→system/admin；數字 chat_id→該會員；其餘→本 agent"""
+    cid = str(chat_id or "").strip()
+    if is_admin(cid, agent_config):
+        return "system", "admin"
+    if cid.isdigit():
+        return "member_%s" % cid, cid
+    return "system", os.environ.get("MOK_AGENT_NAME") or cid or "agent"
+
+
+def _sched_name(schedule: str, command: str) -> str:
+    """任務名＝cron_<指令尾段>__<排程+指令 hash6>；同排程同指令重複報名會撞同一名字（天然去重）"""
+    toks = command.split()
+    tail = os.path.basename(toks[-1]) if toks else "cmd"
+    tail = re.sub(r"[^\w\u4e00-\u9fff]", "_", tail)[:24].strip("_") or "cmd"
+    digest = hashlib.md5(("%s|%s" % (schedule, command)).encode("utf-8")).hexdigest()[:6]
+    return "cron_%s__%s" % (tail, digest)
+
+
+def _sched_jobs(chat_id, agent_config) -> list:
+    """可視任務清單：管理員看全部，其他人只看自己 tenant（讀不到回空清單）"""
+    lib = _sched()
+    if not lib:
+        return []
+    try:
+        conn = lib["store"].init(lib["store"].connect())
+        jobs = lib["store"].list_jobs(conn)
+    except Exception as e:
+        logging.warning("[cron_tool] 讀取調度任務表失敗：%s", e)
+        return []
+    if not is_admin(chat_id, agent_config):
+        tenant, _ = _sched_identity(chat_id, agent_config)
+        jobs = [j for j in jobs if j["tenant"] == tenant]
+    return jobs
+
+
+def _sched_list_text(jobs) -> str:
+    """調度器清單顯示（純顯示層）：任務名即 /cron delete 的鍵，故不另編號，避免同 crontab 行號混淆"""
+    if not jobs:
+        return ""
+    out = "📋 **中央調度器排隊中：%d 個任務**（由唯一一條心跳執行；刪除用任務名）\n\n" % len(jobs)
+    for j in jobs[:LIST_LIMIT]:
+        out += "%s `%s`\n   `%s` → 下次 %s ｜上次 %s%s\n" % (
+            "✅" if j["enabled"] else "⏸", j["name"], j["schedule"],
+            j["next_run"] or "-", (j["last_status"] or "未跑")[:8],
+            (" ｜連敗 %d" % j["fail_streak"]) if j["fail_streak"] else "")
+    if len(jobs) > LIST_LIMIT:
+        out += "…其餘 %d 個（完整清單：`python3 ~/.mok/tools/scheduler/sched_cli.py list`）\n" % (
+            len(jobs) - LIST_LIMIT)
+    if any(not j["enabled"] for j in jobs):
+        out += "（⏸＝暫停中；`sched_cli.py enable <任務名>` 才恢復）\n"
+    return out + "\n"
+
+
+def _sched_add(cron_line: str, chat_id=None, agent_config=None):
+    """報名中央調度器。回 (True/False, 訊息)；回 None 代表交回舊路徑（crontab）"""
+    lib = _sched()
+    if not lib:
+        return None
+    parts = (cron_line or "").strip().split(None, 5)
+    if len(parts) < 6 or parts[0].startswith("@"):
+        return None                       # 欄位不足／@reboot 等特殊排程 → 留給 crontab
+    schedule, command = " ".join(parts[:5]), parts[5]
+    ok, why = lib["check"](command)
+    if not ok:                            # 危險指令一律拒絕，唔會退回 crontab 繞過
+        return False, "❌ 指令被中央調度器攔截：%s" % why
+    try:
+        lib["cron"].validate(schedule)
+        nxt = lib["cron"].next_after(datetime.datetime.now(), schedule)
+    except Exception as e:
+        # 排程不合法就明確報錯，唔可以靜靜退回 crontab（會寫入一條永遠唔會跑嘅垃圾行）
+        return False, "❌ 排程無效（%s）：`%s`" % (e, schedule)
+    if nxt is None:
+        return False, "❌ 排程永不到期（例如 2 月 31 日）：`%s`" % schedule
+    nxt_s = nxt.strftime("%Y-%m-%d %H:%M:%S")
+    tenant, owner = _sched_identity(chat_id, agent_config)
+    name = _sched_name(schedule, command)
+    try:
+        conn = lib["store"].init(lib["store"].connect())
+        ex = lib["store"].get_job(conn, name)
+        if ex and not ex["archived"]:
+            return False, "⚠️ 該任務已在中央調度器排隊：`%s`（同一排程＋指令）" % name
+        if ex:                            # 以前封存過 → 復活，不另開新任務
+            lib["store"].update_fields(conn, ex["id"], archived=0, enabled=1,
+                                       next_run=nxt_s)
+            return True, "♻️ 已重新啟用調度任務：`%s`（下次 %s）" % (name, nxt_s)
+        lib["store"].add_job(conn, name=name, schedule=schedule, command=command,
+                             tenant=tenant, owner=owner, source="cron_tool",
+                             description="經 /cron add 報名", next_run=nxt_s)
+    except Exception as e:
+        logging.warning("[cron_tool] 寫入調度器失敗，退回系統 crontab：%s", e)
+        return None
+    return True, ("✅ 已加入中央調度器：`%s`\n"
+                  "   排程 `%s` → 下次 %s\n"
+                  "   租戶 %s／擁有者 %s\n"
+                  "   系統 crontab 未改動，心跳每分鐘自動接手。"
+                  % (name, schedule, nxt_s, tenant, owner))
+
+
+# ------------------ 低風險報名（register）------------------
+# 2026-12-04 衍｜方案A：定時任務的日常入口。免確認、即時生效。
+# 風險不是靠主人逐次按掣承擔，而是靠三層：指令形狀白名單、路徑圍欄、租戶配額。
+
+_REG_METACHAR = re.compile(r"[;&|<>`$(){}\[\]\n\r]")
+_REG_INTERP = {"python3", "bash"}
+_REG_QUOTA = {"member": 10, "agent": 20}      # 管理員不限
+_REG_MIN_INTERVAL = 5                          # 非管理員最密（分鐘）
+_REG_DENY = (
+    "/home/ubuntu/.mok/core",
+    "/home/ubuntu/.mok/tools/scheduler",
+    "/home/ubuntu/.mok/user/admin",
+)
+
+
+def _reg_kind(chat_id, agent_config):
+    """回 (kind, tenant, owner)：admin／member（數字 chat_id）／agent。"""
+    tenant, owner = _sched_identity(chat_id, agent_config)
+    if is_admin(chat_id, agent_config):
+        return "admin", tenant, owner
+    return ("member" if str(chat_id or "").strip().isdigit() else "agent"), tenant, owner
+
+
+def _reg_roots(kind, chat_id):
+    """可執行的腳本範圍（用 realpath 比對）。管理員不限，回 None。"""
+    if kind == "admin":
+        return None
+    mok = "/home/ubuntu/.mok"
+    if kind == "member":
+        return [os.path.join(mok, "user", str(chat_id).strip())]
+    name = os.environ.get("MOK_AGENT_NAME") or ""
+    roots = [os.path.join(mok, "tools"), os.path.join(mok, "scripts")]
+    if name:
+        roots.append(os.path.join(mok, "agent", name))
+    return roots
+
+
+def _reg_guard(command: str, kind: str, chat_id) -> Optional[str]:
+    """回 None＝放行；否則回一句「拒絕原因＋怎麼改」。"""
+    if _REG_METACHAR.search(command):
+        return ("❌ 指令含 shell 串接符號（`; | & > $ ( )`）。register 只接受單一腳本呼叫，"
+                "例如 `0 4 * * * python3 /home/ubuntu/.mok/agent/你/jobs/x.py`；"
+                "要多步流程就寫進腳本內。")
+    toks = command.split()
+    if not toks:
+        return "❌ 指令是空的。"
+    if os.path.basename(toks[0]) not in _REG_INTERP:
+        return ("❌ 只准用 `python3` 或 `bash` 跑一支腳本（收到 `%s`）。"
+                "例：`*/10 * * * * python3 /home/ubuntu/.mok/agent/你/jobs/check.py`" % toks[0])
+    if len(toks) < 2 or toks[1].startswith("-"):
+        return "❌ 缺少腳本路徑（不支援 `-c` 內聯程式碼）。請把邏輯寫成檔案再報名。"
+    script = toks[1]
+    if not script.startswith("/"):
+        return ("❌ 腳本要用絕對路徑，例如 `/home/ubuntu/.mok/agent/你/jobs/x.py`；"
+                "調度器不繼承你的 shell 工作目錄。")
+    real = os.path.realpath(script)
+    for d in _REG_DENY:
+        if real == d or real.startswith(d + "/"):
+            return "❌ 此路徑屬系統核心／調度器本身，不可由 register 排程：`%s`" % real
+    roots = _reg_roots(kind, chat_id)
+    if roots is not None and not any(real == r or real.startswith(r + "/") for r in roots):
+        return ("❌ 腳本必須放在你自己的範圍內（%s），收到 `%s`。"
+                % ("、".join("`%s`" % r for r in roots), real))
+    if not os.path.isfile(real):
+        return "❌ 找不到腳本 `%s`。先寫好檔案再報名，否則排程只會每分鐘失敗。" % real
+    return None
+
+
+def _reg_too_frequent(minute_field: str) -> bool:
+    """非管理員最密每 5 分鐘一次，防一個任務把機拖死。"""
+    f = (minute_field or "").strip()
+    if f == "*":
+        return True
+    m = re.fullmatch(r"\*/(\d+)", f)
+    return bool(m and int(m.group(1)) < _REG_MIN_INTERVAL)
+
+
+def _reg_quota(kind, tenant, owner):
+    """回 (已用, 上限)；上限 0 代表不限。"""
+    limit = 0 if kind == "admin" else _REG_QUOTA.get(kind, _REG_QUOTA["member"])
+    if not limit:
+        return 0, 0
+    lib = _sched()
+    if not lib:
+        return 0, limit
+    try:
+        conn = lib["store"].init(lib["store"].connect())
+        jobs = lib["store"].list_jobs(conn, include_archived=True)
+    except Exception as e:
+        logging.warning("[cron_tool] 配額查詢失敗：%s", e)
+        return 0, limit
+    used = sum(1 for j in jobs
+               if j["tenant"] == tenant and j["owner"] == owner and not j["archived"])
+    return used, limit
+
+
+def _register_job(cron_line: str, chat_id=None, agent_config=None):
+    """register：驗證 → 配額 → 報名中央調度器。回 (True/False, 訊息)。"""
+    cron_line = (cron_line or "").strip()
+    parts = cron_line.split(None, 5)
+    if len(parts) < 6 or parts[0].startswith("@"):
+        return False, ("❌ 格式應為「分 時 日 月 週 指令」，例如 "
+                       "`0 4 * * * python3 /home/ubuntu/.mok/agent/你/jobs/x.py`"
+                       "（`@reboot` 這類開機任務不走 register）。")
+    kind, tenant, owner = _reg_kind(chat_id, agent_config)
+    if kind != "admin" and _reg_too_frequent(parts[0]):
+        return False, ("❌ 非管理員最密每 %d 分鐘一次（你給的是 `%s`）。"
+                       "要近乎即時就改成常駐腳本，不要靠排程空轉。"
+                       % (_REG_MIN_INTERVAL, parts[0]))
+    why = _reg_guard(parts[5], kind, chat_id)
+    if why:
+        return False, why
+    used, limit = _reg_quota(kind, tenant, owner)
+    if limit and used >= limit:
+        return False, ("⚠️ `%s` 已有 %d 個定時任務，達到上限 %d。"
+                       "先 `delete` 不用的，或把多步流程合併成一支腳本。"
+                       % (owner, used, limit))
+    res = _sched_add(cron_line, chat_id, agent_config)
+    if res is None:
+        return False, "❌ 中央調度器暫時不可用，已拒絕（不會退回系統 crontab）。"
+    ok, msg = res
+    if ok:
+        msg += "\n   ✅ 免確認、即時生效；每分鐘由心跳接手。"
+        msg += ("（配額 %d/%d）" % (used + 1, limit)) if limit else ""
+    return ok, msg
+
+
+def _sched_delete(key, chat_id=None, agent_config=None):
+    """刪除調度任務（軟刪除，可回溯）。key＝任務名；數字交回 crontab 行號處理"""
+    lib = _sched()
+    if not lib:
+        return None
+    name = str(key or "").strip()
+    if not name or name.isdigit():
+        return None
+    try:
+        conn = lib["store"].init(lib["store"].connect())
+        job = lib["store"].get_job(conn, name)
+        if not job or job["archived"]:
+            return False, "❌ 中央調度器找不到任務：`%s`" % name
+        if not is_admin(chat_id, agent_config) \
+                and job["tenant"] != _sched_identity(chat_id, agent_config)[0]:
+            return False, "❌ 無權移除他人的調度任務：`%s`" % name
+        lib["store"].soft_delete(conn, name)
+    except Exception as e:
+        logging.warning("[cron_tool] 調度器移除失敗：%s", e)
+        return None
+    return True, "✅ 已由中央調度器移除（封存保留紀錄，可回溯）：`%s`" % name
+
+
+def _execute_cron_add(cron_line: str, chat_id: str = None, agent_config: dict = None) -> tuple:
+    """實際執行新增 cron 任務：先報名中央調度器，失敗才寫系統 crontab"""
+    routed = _sched_add(cron_line, chat_id, agent_config)
+    if routed is not None:
+        return routed
     current = _get_current_crontab()
     # 檢查是否已存在完全相同的指令（避免重複）
     for line in current:
@@ -570,14 +861,24 @@ def _execute_cron_add(cron_line: str) -> tuple:
     else:
         return False, f"❌ 新增失敗：{err}"
 
-def _execute_cron_delete(line_number: int) -> tuple:
-    """實際執行刪除指定編號的 cron 任務"""
+def _execute_cron_delete(key, chat_id: str = None, agent_config: dict = None) -> tuple:
+    """實際執行刪除：先查中央調度器（任務名）；純數字才當系統 crontab 行號"""
+    routed = _sched_delete(key, chat_id, agent_config)
+    if routed is not None:
+        return routed
+    try:
+        line_number = int(str(key).strip())
+    except Exception:
+        return False, "❌ 請提供中央調度器的任務名，或系統 crontab 的行號。"
     current = _get_current_crontab()
     if line_number < 1 or line_number > len(current):
         return False, f"❌ 編號 {line_number} 超出範圍（共有 {len(current)} 行）"
     # 檢查該行是否為註解或空白（不應該刪除）
     if not current[line_number-1].strip() or current[line_number-1].strip().startswith('#'):
         return False, f"❌ 編號 {line_number} 是註解或空白行，無法刪除。"
+    # 雞生蛋自我保護：調度器心跳／自癒／復活三條永不經此刪除（2026-11-30 衍）
+    if _SCHED_VITAL.search(current[line_number-1]):
+        return False, "❌ 此行為調度器心跳／自癒／復活關鍵線，不可由 /cron delete 移除。"
     deleted_line = current[line_number-1]
     del current[line_number-1]
     success, err = _write_crontab(current)
@@ -605,14 +906,15 @@ async def handle_cron(args, chat_id: str = None, agent_config: dict = None):
         args = args.strip()
         if not args:
             return (
-                "⏰ **Cron 任務管理**\n"
+                "⏰ **定時任務登記台**（全機只有一條心跳，不改系統 crontab）\n"
                 "可用指令：\n"
-                "  `/cron list`               – 列出所有任務\n"
-                "  `/cron add \"排程 指令\"`    – 新增任務（需確認）\n"
-                "  `/cron delete 編號`        – 刪除任務（需確認）\n"
-                "  `/cron log [行數]`         – 查看執行日誌\n"
+                "  `/cron register \"排程 指令\"` – 報名調度器（免確認、即時生效）\n"
+                "  `/cron list`                   – 看自己租戶的任務與下次時間\n"
+                "  `/cron delete 任務名`          – 移除任務（軟刪除，需確認）\n"
+                "  `/cron log [行數]`             – 查看執行日誌\n"
                 "\n範例：\n"
-                "  `/cron add \"0 8 * * * /home/ubuntu/backup.sh\"`"
+                "  `/cron register \"0 8 * * * python3 /home/ubuntu/.mok/agent/你/jobs/x.py\"`\n"
+                "  `/cron delete cron_x.py__a1b2c3`"
             )
         parts = args.split(maxsplit=1)
         action = parts[0].lower()
@@ -620,18 +922,18 @@ async def handle_cron(args, chat_id: str = None, agent_config: dict = None):
 
     # ----- list -----
     if action == "list":
+        sched_jobs = _sched_jobs(chat_id, agent_config)
+        result = _sched_list_text(sched_jobs)
         lines = _get_current_crontab()
-        if not lines:
-            return "📭 目前沒有任何 cron 任務。"
-        tasks = _parse_cron_lines(lines)
+        tasks = _parse_cron_lines(lines) if lines else []
         if not tasks:
-            return "📭 目前沒有任何有效的 cron 任務（僅有註解）。"
+            return result or "📭 目前沒有任何 cron 任務。"
 
         # 🕐 2026-10-19：明示系統時區，並逐條換算顯示時區（純顯示，不改排程）
         sys_tz = _get_system_tz_name()
         sys_off = _fmt_offset(_tz_offset_hours(sys_tz))
         tgt_off = _fmt_offset(_tz_offset_hours(CRON_DISPLAY_TZ))
-        result = "📋 **目前的 Cron 任務**（共 %d 條）\n\n" % len(tasks)
+        result += "📋 **系統 crontab 剩餘 %d 條**（心跳／自癒／開機類；唔經調度器）\n\n" % len(tasks)
         result += "🌐 系統時區：`%s`（UTC%s）— 排程 5 個時間欄位一律以此解析\n" % (sys_tz, sys_off)
         result += "🕐 每條另附 `%s`（UTC%s）換算。**寫排程時要寫系統時區，不是香港時間**：\n" % (CRON_DISPLAY_TZ, tgt_off)
         result += "  例：想要 HKT 每天 04:00，要寫 `0 20 * * *`（前一日 20:00 UTC）。\n\n"
@@ -646,6 +948,17 @@ async def handle_cron(args, chat_id: str = None, agent_config: dict = None):
             if desc:
                 result += desc
         return result
+
+    # ----- register (免確認) -----
+    elif action == "register":
+        if not rest:
+            return ("❌ 請提供「分 時 日 月 週 指令」。例：\n"
+                    "`/cron register \"0 4 * * * python3 /home/ubuntu/.mok/agent/你/jobs/x.py\"`")
+        ok, msg = _register_job(rest, chat_id, agent_config)
+        if not ok:
+            return msg
+        _desc = _get_cron_description(rest)
+        return msg + (("\n\n📖 任務說明：\n" + _desc) if _desc else "")
 
     # ----- add (需確認) -----
     elif action == "add":
@@ -670,7 +983,8 @@ async def handle_cron(args, chat_id: str = None, agent_config: dict = None):
         # 產生確認碼
         token = generate_token(chat_id, "add", rest)
         _confirm.register(token, "cron", "cron_add", rest, chat_id)
-        warning = "⚠️ **新增 Cron 任務**\n`" + rest + "`"
+        warning = ("⚠️ **新增 Cron 任務**（會排入中央調度器，由唯一一條心跳執行）\n`"
+                   + rest + "`")
         _desc = _get_cron_description(rest)
         if _desc:
             warning += "\n\n📖 任務說明：\n" + _desc
@@ -678,19 +992,28 @@ async def handle_cron(args, chat_id: str = None, agent_config: dict = None):
 
     # ----- delete (需確認) -----
     elif action == "delete":
-        if not rest or not rest.strip().isdigit():
-            return "❌ 請提供要刪除的任務編號（從 `/cron list` 取得）。"
-        line_num = int(rest.strip())
-        # 檢查該編號是否存在且有效
-        lines = _get_current_crontab()
-        if line_num < 1 or line_num > len(lines):
-            return f"❌ 編號 {line_num} 超出範圍（共有 {len(lines)} 行）。"
-        target_line = lines[line_num-1].strip()
-        if not target_line or target_line.startswith('#'):
-            return f"❌ 編號 {line_num} 是註解或空白行，無法刪除。"
-        # 管理員檢查
-        if not is_admin(chat_id, agent_config):
-            return "❌ 只有管理員可以刪除 cron 任務。"
+        key = (rest or "").strip()
+        if not key:
+            return "❌ 請提供要刪除的任務名（中央調度器）或行號（系統 crontab）。"
+        if key.isdigit():
+            # 系統 crontab：行號，只有管理員可動
+            if not is_admin(chat_id, agent_config):
+                return "❌ 只有管理員可以改動系統 crontab。"
+            line_num = int(key)
+            lines = _get_current_crontab()
+            if line_num < 1 or line_num > len(lines):
+                return f"❌ 編號 {line_num} 超出範圍（共有 {len(lines)} 行）。"
+            target_line = lines[line_num-1].strip()
+            if not target_line or target_line.startswith('#'):
+                return f"❌ 編號 {line_num} 是註解或空白行，無法刪除。"
+            if _SCHED_VITAL.search(target_line):
+                return "❌ 此行為調度器心跳／自癒／復活關鍵線，不可由 /cron delete 移除。"
+        else:
+            # 中央調度器：任務名（會員只能動自己 tenant 的，執行時再驗一次）
+            job = next((j for j in _sched_jobs(chat_id, agent_config) if j["name"] == key), None)
+            if not job:
+                return f"❌ 中央調度器找不到任務：`{key}`（用 `/cron list` 看清單）"
+            target_line = "%s ｜ `%s` → `%s`" % (job["name"], job["schedule"], job["command"])
         # 產生確認碼
         token = generate_token(chat_id, "delete", rest)
         _confirm.register(token, "cron", "cron_delete", rest, chat_id)
@@ -716,7 +1039,7 @@ async def handle_cron(args, chat_id: str = None, agent_config: dict = None):
             return f"❌ 讀取日誌失敗：{e}"
 
     else:
-        return f"❌ 未知動作：{action}。支援：list, add, delete, log"
+        return f"❌ 未知動作：{action}。支援：list, register, delete, log, add"
 
 # ------------------ 自然化函數 ------------------
 

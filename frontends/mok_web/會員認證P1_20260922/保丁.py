@@ -626,15 +626,15 @@ def passkey_page():
         return redirect('/login')
     body = ('<!doctype html><html><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            '<title>Passkey 管理</title>%s%s</head><body><div class="card">%s%s</div>%s</body></html>'
+            '<title>Passkey 管理</title>%s%s<link rel="stylesheet" href="/static/member-theme.css?v=20261206"></head><body><div class="card">%s%s</div>%s</body></html>'
             % (PAGE_CSS, PK_JS_COMMON, PASSKEY_PAGE_BODY, PASSKEY_PAGE_JS, ''))
     return body
 
 
 LOGIN_BLOCK = """
 <div style="margin-top:18px">
- <div style="display:flex;align-items:center;gap:10px;color:#8b93b5;font-size:12px;margin-bottom:10px">
-  <span style="flex:1;height:1px;background:#2c3560"></span>或<span style="flex:1;height:1px;background:#2c3560"></span>
+ <div style="display:flex;align-items:center;gap:10px;color:var(--mk-text-dim,#a7a7b4);font-size:12px;margin-bottom:10px">
+  <span style="flex:1;height:1px;background:var(--mk-line-2,rgba(255,255,255,.15))"></span>或<span style="flex:1;height:1px;background:var(--mk-line-2,rgba(255,255,255,.15))"></span>
  </div>
  <button type="button" style="margin-top:8px" onclick="mokPasskeyLogin()">🔐 用 Passkey 登入（指紋／Face ID）</button>
  <div id="pkmsg" class="sub" style="margin-top:10px"></div>
@@ -662,8 +662,8 @@ async function mokPasskeyLogin(){
 """
 
 SECURITY_BLOCK = """
-<div style="margin-top:16px;border-top:1px solid #2c3560;padding-top:14px">
- <a href="/security/passkey" style="color:#7aa2ff;font-weight:700">🔐 Passkey（指紋／Face ID）管理 →</a>
+<div style="margin-top:16px;border-top:1px solid var(--mk-line-2,rgba(255,255,255,.15));padding-top:14px">
+ <a href="/security/passkey" style="color:var(--mk-accent-soft,#7fd8c4);font-weight:700">🔐 Passkey（指紋／Face ID）管理 →</a>
  <p class="sub" style="margin-top:6px">支援指紋、Face ID、Windows Hello、實體安全金鑰。</p>
 </div>
 """

@@ -76,6 +76,7 @@ fi
 
 
 # ---------- 3) 超閾值 → 清理 ----------
+CLEAN_RELEASED_MB=""   # do_clean 回填：根磁碟實際釋放 MB（空=未執行清理）
 do_clean(){
   echo "## 🧹 自動清理記錄" >> "$REPORT"
   local avail_before avail_after
@@ -119,7 +120,8 @@ do_clean(){
   done < <(find "$H/.pm2/logs" -type f -size +"${PM2_LOG_MAX_MB}"M 2>/dev/null)
 
   avail_after=$(df -kP / | awk 'NR==2{print $4}')
-  echo "- 根磁碟釋放：$(( (avail_after-avail_before)/1024 )) MB" >> "$REPORT"
+  CLEAN_RELEASED_MB=$(( (avail_after-avail_before)/1024 ))
+  echo "- 根磁碟釋放：${CLEAN_RELEASED_MB} MB" >> "$REPORT"
 }
 
 if [ -n "$ALERTS" ] && [ "$NO_CLEAN" = 0 ]; then
@@ -135,9 +137,16 @@ if [ -n "$ALERTS" ]; then
     echo
     echo "報告：\`$REPORT\`"
   } > "$ALERTFILE"
+  if [ -z "${CLEAN_RELEASED_MB}" ]; then
+    CLEAN_MSG="本次未執行自動清理。"
+  elif [ "${CLEAN_RELEASED_MB}" -le 0 ]; then
+    CLEAN_MSG="本次已清理：根磁碟實測釋放 0 MB（物件已入回收站，滿 7 天由排程釋放）。"
+  else
+    CLEAN_MSG="本次已清理：根磁碟實測釋放 ${CLEAN_RELEASED_MB} MB。"
+  fi
   [ "$DRY_RUN" = 1 ] || notify "💽 磁碟運維侍女｜容量告警
 ${ALERTS}
-已自動清理 .cache／舊備份，詳見報告。"
+${CLEAN_MSG}詳見報告。"
   log "ALERT 已觸發並推送"
 else
   printf '# ✅ 目前無磁碟容量告警（%s）\n' "$(date '+%F %T')" > "$ALERTFILE"

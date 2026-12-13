@@ -78,6 +78,27 @@ const BILLBOARDS = [
 ];
 
 
+// ===== 2026-11-30 尺度手術（設計：澄）=====
+// 病根：建築 w/d 只有 2~3.5、h 只有 2~6 → 等於 2~6 米「電話亭」，唔係大廈
+// 新值：h x5 = 10~30 米、w/d x2 = 4~7 米、平面座標散開 x1.6
+// 全部參數集中在呢一行，日後只改呢度
+var CITY_SCALE = { w:2, h:5, spread:1.6 };
+BUILDINGS.forEach(function(b){
+  b.pos[0] = b.pos[0]*CITY_SCALE.spread;
+  b.pos[2] = b.pos[2]*CITY_SCALE.spread;
+  b.w = b.w*CITY_SCALE.w;
+  b.d = b.d*CITY_SCALE.w;
+  b.h = b.h*CITY_SCALE.h;
+});
+// 修原始數據 bug：金主天使投資 pos y=15 令建築浮空，全部壓回地面
+BUILDINGS.forEach(function(b){ b.pos[1] = 0; });
+BILLBOARDS.forEach(function(b){
+  b.pos[0] = b.pos[0]*CITY_SCALE.spread;
+  b.pos[2] = b.pos[2]*CITY_SCALE.spread;
+  b.pos[1] = b.pos[1]*2.2;
+});
+console.log('[CITY_SCALE]', JSON.stringify(CITY_SCALE), 'buildings=' + BUILDINGS.length);
+
 let user_setting = [
   {text:"水平拖曳 → 水平旋轉", nb:0.05},
   {text:"垂直拖曳 → 俯仰角度", nb:0.01},

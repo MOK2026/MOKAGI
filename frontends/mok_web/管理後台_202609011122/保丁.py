@@ -168,11 +168,39 @@ def _recent_logs(n=12):
 def _esc(s):
     return str(s).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
 
-def _fmt_ts(ts):
+# 2026-11-09 稚：原本用 time.localtime()，但伺服器 TZ=UTC，管理頁時間比香港慢 8 小時，
+# 主人比對執行日誌／對話時間時對唔上。改用 MOK_ADMIN_TIME_ZONE（小時，預設 8＝香港）。
+def _tz_offset_hours():
     try:
-        return time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))
+        return int(float(os.environ.get('MOK_ADMIN_TIME_ZONE') or ''))
+    except Exception:
+        return 8
+
+_TZ_OFF = _tz_offset_hours()
+
+def _fmt_ts(ts):
+    """epoch → 香港時間字串；0/None 回 '-'。"""
+    try:
+        ts = float(ts or 0)
+        if ts <= 0:
+            return '-'
+        return time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts + _TZ_OFF * 3600))
     except Exception:
         return '-'
+
+def _last_seen_map():
+    """每位會員最後活動時間：取 usage 表最後一筆 ts（純讀取，不寫任何表）。"""
+    out = {}
+    try:
+        with _connect() as conn:
+            for r in conn.execute('SELECT username, MAX(ts) AS ts FROM usage GROUP BY username'):
+                try:
+                    out[r['username']] = float(r['ts'] or 0)
+                except Exception:
+                    pass
+    except Exception as e:
+        print('[管理後台] 最後活動讀取失敗: %s' % e)
+    return out
 
 def _fmt_tokens(n):
     try:
@@ -352,6 +380,7 @@ def admin_member():
     csrf = _csrf_token()
     hidden = '<input type="hidden" name="csrf" value="%s">' % csrf
 
+    _seen = _last_seen_map()
     rows = []
     for u in users:
         uname = _esc(u['username'])
@@ -376,7 +405,7 @@ def admin_member():
 <td class="mono" data-l="餘額">{_fmt_tokens(u.get('balance_tokens'))}</td>
 <td class="mono" data-l="本月用量">{_fmt_tokens(u.get('monthly_used'))}</td>
 <td data-l="註冊時間">{_fmt_ts(u.get('created_at'))}</td>
-<td data-l="最後登入">{_fmt_ts(u.get('last_login'))}</td>
+<td data-l="最後登入">{_fmt_ts(u.get('last_login'))}<div style="font-size:11px;opacity:.65;margin-top:3px;white-space:nowrap">活動 {_fmt_ts(_seen.get(u['username']) or 0)}</div></td>
 <td data-l="狀態">{status_badge}</td>
 <td class="mops"><div class="ops">
   <form method="post" action="/admin/member/{uname}/plan">{hidden}{plan_select}<button>改方案</button></form>
@@ -386,7 +415,7 @@ def admin_member():
   {('<form method="post" action="/admin/member/' + uname + '/delete">' + hidden + del_btn + '</form>') if del_btn else ''}
 </div></td></tr>""")
 
-    table = ('<div class="tablewrap"><table class="rt"><thead><tr><th>帳號</th><th>方案</th><th>餘額</th><th>本月用量</th><th>註冊時間</th><th>最後登入</th><th>狀態</th><th>管理操作</th></tr></thead><tbody>'
+    table = ('<div class="tablewrap"><table class="rt"><thead><tr><th>帳號</th><th>方案</th><th>餘額</th><th>本月用量</th><th>註冊時間</th><th>最後登入／活動</th><th>狀態</th><th>管理操作</th></tr></thead><tbody>'
              + ''.join(rows) + '</tbody></table></div>') if rows else '<div class="empty">找不到會員</div>'
 
     logs = _recent_logs()
@@ -400,7 +429,7 @@ def admin_member():
     inner = f"""
 <h1>🛡️ Admin 會員管理後台</h1>
 <div class="nav"><span class="sub">管理員：{_esc(admin)}＋凜</span><span class="sp"></span>
-<a href="/admin/member">會員列表</a>｜<a href="/admin/plans">方案設定</a>｜<a href="/admin/tools">🧩 工具鍵權限</a>｜<a href="/member">會員中心</a>｜<a href="/">聊天首頁</a>｜<a href="/logout">登出</a></div>
+<a href="/admin/member">會員列表</a>｜<a href="/admin/plans">方案設定</a>｜<a href="/admin/tools">🧩 工具鍵權限</a>｜<a href="/admin/guests">👤 訪客用量</a>｜<a href="/member">會員中心</a>｜<a href="/">聊天首頁</a>｜<a href="/logout">登出</a></div>
 <div class="cards">
   <div class="card"><div class="v">{total}</div><div class="l">會員總數</div></div>
   <div class="card green"><div class="v">{active}</div><div class="l">啟用中</div></div>
@@ -423,6 +452,166 @@ def admin_member():
 <div class="panel"><h2>📋 最近稽核紀錄</h2>{log_html}</div>
 """
     return _page('Admin 會員管理後台', inner, msg=msg, mtype=mtype)
+
+@app.route('/admin/guests')
+def admin_guests():
+    """訪客用量後台（凜 2026-10-28）：唯讀頁，不改任何資料。
+    資料源：guest_usage（主）+ guest_round（輪數）。
+    本表沒有 agent / ip / 轉化對應欄位 → 頁面明確標示，不假裝有。
+    """
+    r = _require_admin()
+    if r is not None:
+        return r
+
+    month = (request.args.get('month') or time.strftime('%Y-%m')).strip()
+    sort = (request.args.get('sort') or 'used').strip()
+    only_used = (request.args.get('used') or '') == '1'
+    kw = (request.args.get('q') or '').strip()
+    try:
+        limit = max(20, min(1000, int(request.args.get('limit') or 200)))
+    except Exception:
+        limit = 200
+
+    _sort_map = {
+        'used': 'u.used DESC',
+        'used_asc': 'u.used ASC',
+        'last': 'u.last_ts DESC',
+        'first': 'u.first_ts ASC',
+    }
+    order = _sort_map.get(sort, 'u.used DESC')
+
+    _where = ['u.month = ?']
+    _params = [month]
+    if only_used:
+        _where.append('u.used > 0')
+    if kw:
+        _where.append('u.guest_id LIKE ?')
+        _params.append('%' + kw + '%')
+    where_sql = ' AND '.join(_where)
+
+    conn = None
+    try:
+        with _db_lock:
+            conn = _connect()
+            months = [x[0] for x in conn.execute(
+                'SELECT DISTINCT month FROM guest_usage ORDER BY month DESC').fetchall()]
+            st = conn.execute(
+                'SELECT COUNT(*), '
+                'SUM(CASE WHEN used > 0 THEN 1 ELSE 0 END), '
+                'COALESCE(SUM(used), 0), COALESCE(MAX(used), 0) '
+                'FROM guest_usage WHERE month = ?', (month,)).fetchone()
+            total_cnt = int(st[0] or 0)
+            used_cnt = int(st[1] or 0)
+            total_tokens = int(st[2] or 0)
+            max_tokens = int(st[3] or 0)
+            rt = conn.execute(
+                'SELECT COALESCE(SUM(rounds), 0) FROM guest_round WHERE day LIKE ?',
+                (month + '%',)).fetchone()
+            total_rounds = int(rt[0] or 0)
+            rows = conn.execute(
+                'SELECT u.guest_id, u.plan, u.used, u.first_ts, u.last_ts, '
+                'COALESCE((SELECT SUM(g2.rounds) FROM guest_round g2 '
+                'WHERE g2.guest_id = u.guest_id AND g2.day LIKE ?), 0) AS rounds '
+                'FROM guest_usage u WHERE ' + where_sql +
+                ' ORDER BY ' + order + ' LIMIT ?',
+                [month + '%'] + _params + [limit]).fetchall()
+    except Exception as e:
+        return _page('訪客用量', '<div class="panel"><h2>👤 訪客用量</h2>'
+                     '<p class="err">讀取 guest_usage 失敗：%s</p>'
+                     '<p><a href="/admin/member">← 返回會員後台</a></p></div>' % _esc(e))
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if month not in months:
+        months = [month] + months
+    month_opts = ''.join(
+        '<option value="%s"%s>%s</option>' % (_esc(m), ' selected' if m == month else '', _esc(m))
+        for m in months) or '<option value="%s">%s</option>' % (_esc(month), _esc(month))
+
+    sort_defs = [('used', '用量（高→低）'), ('used_asc', '用量（低→高）'),
+                 ('last', '最後活動（新→舊）'), ('first', '首次出現（舊→新）')]
+    sort_opts = ''.join(
+        '<option value="%s"%s>%s</option>' % (k, ' selected' if k == sort else '', _esc(v))
+        for k, v in sort_defs)
+
+    if rows:
+        body = []
+        for g in rows:
+            gid = str(g['guest_id'] or '')
+            short = gid if len(gid) <= 36 else gid[:33] + '…'
+            used = int(g['used'] or 0)
+            rounds = int(g['rounds'] or 0)
+            badge = ('<span class="badge on">有使用</span>' if used > 0
+                     else '<span class="badge off">未使用</span>')
+            body.append(
+                '<tr>'
+                '<td class="mono" data-l="訪客 ID" title="%s">%s</td>'
+                '<td data-l="方案">%s</td>'
+                '<td class="mono" data-l="已用 tokens"><b>%s</b></td>'
+                '<td class="mono" data-l="輪數（當月）">%s</td>'
+                '<td data-l="首次出現">%s</td>'
+                '<td data-l="最後活動">%s</td>'
+                '<td data-l="狀態">%s</td>'
+                '</tr>' % (_esc(gid), _esc(short), _esc(g['plan'] or '-'),
+                           _fmt_tokens(used), (('%d' % rounds) if rounds > 0 else '—'),
+                           _fmt_ts(g['first_ts']), _fmt_ts(g['last_ts']), badge))
+        table = ('<div class="tablewrap"><table class="rt"><thead><tr>'
+                 '<th>訪客 ID</th><th>方案</th><th>已用 tokens</th><th>輪數*</th>'
+                 '<th>首次出現</th><th>最後活動</th><th>狀態</th>'
+                 '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>')
+    else:
+        table = '<div class="empty">此月份沒有符合條件的訪客紀錄</div>'
+
+    avg = int(total_tokens / used_cnt) if used_cnt else 0
+    inner = f"""
+<h1>👤 訪客用量</h1>
+<div class="nav"><span class="sub">管理員：{_esc(session.get('member_user') or '-')}＋凜</span><span class="sp"></span>
+<a href="/admin/member">會員列表</a>｜<a href="/admin/plans">方案設定</a>｜<a href="/admin/tools">🧩 工具鍵權限</a>｜<a href="/member">會員中心</a>｜<a href="/logout">登出</a></div>
+<div class="cards">
+  <div class="card"><div class="v">{total_cnt}</div><div class="l">該月訪客（{_esc(month)}）</div></div>
+  <div class="card green"><div class="v">{used_cnt}</div><div class="l">真的用過</div></div>
+  <div class="card"><div class="v">{_fmt_tokens(total_tokens)}</div><div class="l">總 tokens</div></div>
+  <div class="card purple"><div class="v">{total_rounds}</div><div class="l">總輪數（guest_round 全月）</div></div>
+  <div class="card red"><div class="v">{_fmt_tokens(max_tokens)}</div><div class="l">最高單一訪客</div></div>
+  <div class="card"><div class="v">{_fmt_tokens(avg)}</div><div class="l">人均（用過者）</div></div>
+</div>
+<div class="panel"><h2>🔎 篩選</h2>
+<form class="search" method="get" action="/admin/guests" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+<select name="month">{month_opts}</select>
+<select name="sort">{sort_opts}</select>
+<input type="text" name="q" value="{_esc(kw)}" placeholder="搜尋訪客 ID...">
+<select name="used"><option value="">全部</option><option value="1"{' selected' if only_used else ''}>只顯示有用過</option></select>
+<select name="limit"><option value="100">100 筆</option><option value="200"{' selected' if limit == 200 else ''}>200 筆</option><option value="500">500 筆</option></select>
+<button>套用</button>
+<a href="/admin/guests" style="color:#7aa2ff;font-size:12px;align-self:center">清除</a>
+</form></div>
+<div class="panel"><h2>清單（{_esc(month)}，最多 {limit} 筆）</h2>
+{table}</div>
+<div class="panel"><h2>📖 欄位意思（凜 2026-10-29 依主人指示補）</h2>
+<ul>
+<li><b>訪客 ID</b> —— 系統給未登入者的身分（guest:&lt;sid&gt;）。清掉 cookie 就變成新 ID，所以「同一個人」不一定同一行。</li>
+<li><b>方案</b> —— 訪客一般為 —（未登入本來就沒有方案）。</li>
+<li><b>已用 tokens</b> —— 該月累計 token（輸入＋輸出），來源 token_usage，與前台顯示同一算法。</li>
+<li><b>輪數（當月）</b> —— 該月各日對話輪數合計；對不上時顯示 —，不顯示 0。</li>
+<li><b>首次出現</b> —— 該月<b>第一次被記到用量</b>的時間，不是註冊時間。</li>
+<li><b>最後活動</b> —— 該月<b>最後一次被記到用量</b>的時間，不是登入或登出時間。</li>
+</ul></div>
+<div class="panel"><h2>⚠️ 這張表沒有記什麼</h2>
+<p>本頁只讀 <code>guest_usage</code> 與 <code>guest_round</code>，這兩張表沒有以下欄位，所以頁面上不會出現，也不應用猜的補：</p>
+<ul>
+<li><b>用了哪個 agent</b> —— 缺 agent 欄位。</li>
+<li><b>來源 IP</b> —— 缺 ip 欄位。</li>
+<li><b>有沒有轉化成會員</b> —— 訪客註冊後 <code>_merge_guest_debt()</code> 會把該筆 used 清零並併入付費負債，且不保留對應欄位，因此「訪客 → 會員」的對應關係事後查不回來。</li>
+<li><b>輪數與用量對不上</b> —— <code>guest_round</code> 的 id 與 <code>guest_usage</code> 大多不是同一批（前者全月僅 25 筆、後者 313 筆），對不上的顯示 <b>—</b>，不顯示 0，以免被讀成「零輪卻用了幾十萬 tokens」。</li>
+</ul>
+<p>要看這些，必須先改<b>寫入端</b>（記錄時就寫下 agent／IP／轉化前的 guest_id），不是本頁加欄位能補的。</p>
+</div>
+"""
+    return _page('訪客用量後台', inner)
 
 @app.route('/admin/member/add', methods=['POST'])
 def admin_member_add():
@@ -486,6 +675,11 @@ def admin_member_plan(username):
                 pass
         conn.execute('UPDATE users SET plan=?, balance_tokens=?, monthly_used=0, month_key=? WHERE username=?',
                      (new_plan, _mb, _month_key(), username))
+        # ★ 影 2026-10-22：手動改方案必須同步 vip_eligible 旗標。
+        #   原漏洞：後台只改 plan 不設旗標 → 10 分鐘一次的等級同步巡檢會把 vip 降回 pro
+        #   實測：vip/vip_eligible=0/餘額>0 → 巡檢後變 pro/0。
+        conn.execute("UPDATE users SET vip_eligible=1 WHERE username=? AND plan='vip'", (username,))
+        conn.execute("UPDATE users SET vip_eligible=0 WHERE username=? AND plan IN ('free','pro')", (username,))
         conn.commit()
     _log_action(admin, '改方案', username, f'{u.get("plan")} → {new_plan}')
     return redirect('/admin/member?type=ok&msg=' + urllib_quote(f'{username} 方案已改為 {new_plan}'))

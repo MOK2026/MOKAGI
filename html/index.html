@@ -2,7 +2,7 @@
 <html lang="zh-TW">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes, interactive-widget=resizes-content">
     <title>MOKAGI｜AI Agent 作業系統</title>
     <meta name="description" content="MOKAGI 自託管多 Agent AI 作業系統：100+ 個 AI Agent 分工協作，替你完成對話、資料整理、自動化與內容創作。">
     <link rel="canonical" href="/chat">
@@ -37,7 +37,10 @@
     <script src="{{ asset_url('mok_price.js') }}"></script>
     <script src="{{ asset_url('notify.js') }}"></script>
     <script src="{{ asset_url('stt-voice.js') }}"></script>
+    <!-- [indexPage|即時台|主人 20261211 要求：工作區多一頁即時顯示當前 agent 在做什麼|獨立檔載入，不改 main.js 載入順序|20261211_1605(HK)] -->
+    <script src="{{ asset_url('mok_live.js') }}"></script>
     <script src="{{ asset_url('main.js') }}"></script>
+    <script src="{{ asset_url('report_pub_preview.js') }}"></script>
     <script src="{{ asset_url('noemoji.js') }}"></script>
     <!-- 圖示繪製器：把圖示位置的 emoji 換成 <symbol> 引用 · idx 2026-11-15 05:42 (HK) -->
     {# 停用 2026-11-15：同上，圖示繪製器暫停載入 #}
@@ -68,13 +71,13 @@
     {% endif %}
 </head>
 <body>
-    <!-- ★ 頂端會員 Token 能量條 · idx 2026-10-09 (HK)｜寬 100% 置頂；顏色/高度/閃爍依 Token 剩餘額度分級 --><div id="tokenEnergyBar" class="token-energy-bar"><div class="token-energy-fill" id="tokenEnergyFill"></div></div><div class="app-container">
+    <!-- ★ 頂端會員 詞元 能量條 · idx 2026-10-09 (HK)｜寬 100% 置頂；顏色/高度/閃爍依 Token 剩餘額度分級 --><div id="tokenEnergyBar" class="token-energy-bar"><div class="token-energy-fill" id="tokenEnergyFill"></div></div><div class="app-container">
 
         <!-- ════════════════ 左側：Agent 列表 ════════════════ -->
         <div class="agent-sidebar" id="agentSidebar">
             <div class="agent-header">
                 <span class="agent-header-actions">
-                    <button id="createQiBtn" data-login-only class="mok-pill mok-hidden" style="--tone:#4ec9b0;">➕</button>
+                    <button id="createQiBtn" class="mok-pill" style="--tone:#4ec9b0;" title="建立新 Agent" data-fb="新增">➕</button>
                     <span class="mok-channels" id="mokChannelGroup"><button id="channelBtn" class="mok-pill" style="--tone:#4ec9b0;" title="頻道" aria-haspopup="true" aria-expanded="false">📡 頻道 ▾</button><div class="header-btns-dropdown" id="channelDropdown"><button id="meetingBtn" class="header-dropdown-item" style="--tone:#4ec9b0;" onclick="location.href='會議模式v2'">📋 會議</button><button id="gameBtn" class="header-dropdown-item" style="--tone:#ffb84d;" onclick="location.href='game'">🎮 game</button><button id="live3Btn" class="header-dropdown-item" style="--tone:#e06c9f;" onclick="location.href='report/病毒引擎/直播房3/index.html'">🎬 直播房3</button><button id="social2Btn" class="header-dropdown-item" style="--tone:#4ea3ff;" onclick="location.href='report/春/mokagi社交平台2/index.html'">🌐 mokagi社交平台2</button></div></span>
                     <button id="clearAllJobsBtn" class="mok-pill mok-pill--danger" style="--tone:#e05561; display:none;" title="一鍵清空所有 Agent 的 _job.json">🧹 清空Jobs</button>
                 </span>
@@ -96,13 +99,13 @@
                         <button id="showPendingBtn" class="header-tool-btn mok-pill" data-foldable="1" style="--tone:#4ec9b0; display:none;">📋 未完成工作</button>
                     </div>
                 </div>
-                <!-- ★ 更多 = 會員面板（by idx 2026-09-20；2026-09-21 改版）：下方依序 = Token 餘額鍵（兼任會員面板入口，src="/member"）/ 完成提示鍵 / 空行 / 軟重啟鍵 -->
+                <!-- ★ 更多 = 會員面板（by idx 2026-09-20；2026-09-21 改版）：下方依序 = 詞元 餘額鍵（兼任會員面板入口，src="/member"）/ 完成提示鍵 / 空行 / 軟重啟鍵 -->
                 <button id="headerMoreBtn" class="header-more-btn mok-pill mok-pill--ghost" style="--tone:#8a8a95; display:inline-flex;" title="更多功能（會員）"><span id="headerMemberName">載入中…</span></button>
                 <div class="header-btns-dropdown" id="headerBtnsDropdown">
                     <div class="header-more-static" id="headerMoreStatic">
                         <!-- src="/member" 鍵：點它開會員浮動面板（iframe src=/member） -->
-                        <!-- ★ 2026-09-27：會籍鍵已移除，改由下方 Token 餘額鍵開啟會員面板 -->
-                        <div class="header-token-balance header-dropdown-item" id="headerTokenBalance" data-src="/member" title="Token 餘額：免費＋付費（點擊開會員面板）">🧮 —</div>
+                        <!-- ★ 2026-09-27：會籍鍵已移除，改由下方 詞元 餘額鍵開啟會員面板 -->
+                        <div class="header-token-balance header-dropdown-item" id="headerTokenBalance" data-src="/member" title="詞元 餘額：免費＋付費（點擊開會員面板）">🧮 —</div>
                         <button id="notifyToggleBtn" class="header-dropdown-item notify-toggle-btn" title="完成提示">🔔 通知</button>
                         <!-- ★ 護眼鍵組搬入會員框 by idx 2026-10-10 (HK)：原在聊天頂列 #agentHeaderBtns，主人指示移入會員下拉；id 與事件綁定不變，main.js 護眼模組免改 -->
                         <button id="eyeCareBtn" class="header-dropdown-item" style="--tone:#e0a458;" aria-pressed="false" title="護眼模式（低藍光暖色，適合關燈使用）">🌙 護眼</button>
@@ -168,6 +171,7 @@
                         <button id="attachFileBtn" title="加入檔案">📎 <span class="btn-label">加入檔案</span></button>
                         <button id="clearChatBtn" title="清空對話">🗑️ <span class="btn-label">清空對話</span></button>
                         <button id="fontSizeBtn" title="放大字體">🔠 <span class="btn-label" id="fontSizeLabel">放大字體</span></button>
+                        <button id="fillerBtn" title="墊場音：開（點擊關閉）"><span class="filler-ico">🔊</span> <span class="btn-label">墊場音</span></button>
                     </div>
                     <button id="recordBtn" title="錄音">🎤 <span class="btn-label">錄音</span></button>
                     <button id="sendBtn" title="送出">📨 <span class="btn-label">送出</span></button>
@@ -188,7 +192,7 @@
                     <button data-tool="pages" title="mokagi 頻道清單（會員頁面即時清單＋admin 頁面權限開關）">📡 mokagi 頻道清單</button>
                     <button data-tool="search">🔍 搜尋</button>
                     <button id="notebookBtn" data-tool="notebook" title="筆記">📝 筆記</button>
-                    <button id="toolsTokenBalance" class="tools-token-balance" data-tool="billing" data-member-only title="查看 MOKAGI 用量帳單（token）">📊 token</button>
+                    <button id="toolsTokenBalance" class="tools-token-balance" data-tool="billing" data-member-only title="查看 MOKAGI 用量帳單（詞元）">📊 詞元</button>
                     <button data-tool="會員系統說明" title="會員系統說明">💠 會員系統說明</button>
                     <button data-tool="快取日報" data-admin-only class="mok-hidden" title="快取日報">📰 快取日報</button>
                     <button data-tool="金流後台" data-admin-only class="mok-hidden" title="充值金流後台（訂單／入帳／收款設定）">💳 金流後台</button>
@@ -212,6 +216,9 @@
                 </div>
                 <button id="toolsMoreBtn" class="tools-more-btn" title="更多工具" style="display:none;">⋯</button>
                 <div class="header-btns-dropdown" id="toolsMoreDropdown"></div>
+                <!-- [indexPage|主人：工作區（工作列表）字太細，要拉動式放大縮小|工作區頂欄加一粒 🔠，開同一個字級面板（對話／工作區兩行），不另建第二套 UI|20261211_1410(HK)] -->
+                <button id="liveStageBtn" class="tools-wsfs-btn tools-live-btn" type="button" title="即時台：當前 agent 正在做什麼（工具／圖片／影音即時顯示）">⚡</button>
+                <button id="wsFontBtn" class="tools-wsfs-btn" type="button" title="工作區字體大小（撳一下拉動）" aria-haspopup="true" aria-expanded="false">🔠</button>
                 <button id="toggleToolsPanel">❌</button>
             </div>
             <div class="tools-content" id="toolsContent"></div>
@@ -338,7 +345,7 @@
       if(window.MOK_LOGGED_IN){ for(_k=0;_k<_mem.length;_k++){ _mem[_k].classList.remove('mok-mh'); } }
       if(!on){
         /* idx|2026-10-24 18:25(HK)|非 admin 可見清單加入自助頁原型|避免 reveal() 先隱藏、矩陣放行後仍被覆蓋 */
-        var _allow={room:1,billing:1,bookmark:1,search:1,pages:1,'頻道清單':1,mokagiWIKI:1,'會員系統說明':1,'自助頁原型':1};
+        var _allow={live:1,room:1,billing:1,bookmark:1,search:1,pages:1,'頻道清單':1,mokagiWIKI:1,'會員系統說明':1,'自助頁原型':1};
         for(_k=0;_k<_all.length;_k++){
           var _b=_all[_k];
           if(_b.id==='agentInfoBtn'||_b.id==='notebookBtn'){ _b.classList.remove('mok-mh'); continue; }
@@ -366,7 +373,7 @@
       for(var n=0;n<_ahb.length;n++){
         var _b=_ahb[n];
         /* 公開層（免登入）：頻道鍵組保留顯示、可點；[data-login-only] 交由登入狀態決定 */
-        if(_b.closest('#mokChannelGroup')||_b.hasAttribute('data-login-only')) continue;
+        if(_b.closest('#mokChannelGroup')||_b.hasAttribute('data-login-only')||_b.id==='createQiBtn') continue;   /* indexPage|20261125_2016(HK)：訪客都見到 ➕，建立 Agent 前先註冊（身分閘在 main.js showCreateAgentModal） */
         _b.classList.toggle('mok-hidden', !window.MOK_LOGGED_IN);
         _b.disabled=!window.MOK_LOGGED_IN;
         _b.style.pointerEvents=window.MOK_LOGGED_IN?'':'none';

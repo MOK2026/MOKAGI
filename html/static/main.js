@@ -62,6 +62,9 @@
             if (!label) continue;
             var _um = (/^url:\s*(\S+)\s*$/i).exec(send || '');
             if (_um && _um[1].indexOf('https://') === 0 && _um[1].search(/[\s<>]/) < 0) { out.push({ label: label, url: _um[1], isUrl: true }); continue; }
+            // [靜|2026-11-29|額度引導] 新增 panel: 種類 → 一撳開站內會員面板（auth＝訪客去登入、已登入去充值）
+            var _pm = (/^panel:\s*(\S+)\s*$/i).exec(send || '');
+            if (_pm) { out.push({ label: label, panel: _pm[1], isPanel: true }); continue; }
             out.push({ label: label, send: send || label });
         }
         return out;
@@ -498,6 +501,36 @@ function titlePreviewText(text, limit) {
     return s.length > n ? s.slice(0, n) + '…' : s;
 }
 
+/* ===== 剝走附件前言（對話歷史摘要用）=====
+ * [idx|對話歷史摘要|附件訊息送到模型的正文前面有一大段「使用者附加了以下檔案…→ 使用者的問題：」，
+ *  這段對模型有用、對人卻是廢字。這裡只做顯示層抽取：優先取「使用者的問題：」之後的真正內容
+ *  （錄音的 STT 轉寫緊接在 [[🎤N]] 之後，所以取到的就是主人當日真正講過的話），再清定位標記與收尾句。
+ *  不改 DB、不改氣泡、不改送給模型的原文；沒有前言者原樣返回（零回歸）|20261210_1145(HK)] */
+const _ATT_HEADER_RE = /^使用者附加了以下檔案/;
+const _ATT_BULLET_RE = /^[·•]\s*(?:🎤|🖼️|🎥)/;
+const _ATT_NOTE_RE   = /^（下列路徑皆為暫存檔/;
+const _ATT_ITEM_RE   = /^-\s*(?:🎵|🖼️|🎥|📄|📎|📁)/;
+const _ATT_TAIL_RE   = /^請根據上述檔案內容回答。?$/;
+function stripAttachmentPreamble(text) {
+    if (text === null || text === undefined) return '';
+    let s = String(text).replace(/\r\n?/g, '\n');
+    // ① 標準格式：正文在「使用者的問題：」之後（取最後一個，附件內文含同名詞亦不誤中）
+    const k = Math.max(s.lastIndexOf('使用者的問題：'), s.lastIndexOf('使用者的問題:'));
+    if (k >= 0) {
+        s = s.slice(k).replace(/^使用者的問題[：:]/, '');
+    } else if (_ATT_HEADER_RE.test(s.trim())) {
+        // ② 舊格式（無「使用者的問題：」）：逐行剝走前言（標題／規則／暫存提示／附件行）
+        s = s.split('\n').filter(function (ln) {
+            const t = ln.trim();
+            return !(_ATT_HEADER_RE.test(t) || _ATT_BULLET_RE.test(t) || _ATT_NOTE_RE.test(t)
+                  || _ATT_ITEM_RE.test(t) || _ATT_TAIL_RE.test(t));
+        }).join('\n');
+    }
+    return s.replace(/\[\[(?:🎤|🖼️|🎥)\d+\]\]/g, ' ')
+            .replace(/請根據上述檔案內容回答。?/g, ' ')
+            .replace(/\s+/g, ' ').trim();
+}
+
 /* ===== 媒體逐字索引（語音 STT／截圖 vision）=====
  * [idx|主人反映：錄音與截圖訊息在「對話歷史」只顯示「使用者附加了以下檔案…」開頭，
  *  完全認不出當時講過乜|建立「檔案絕對路徑 → 轉錄／分析文字」索引。來源是每則回覆 rounds 的
@@ -648,6 +681,7 @@ function attachmentKindIcon(att) {
 function updateAttachmentsUI() {
     const container = document.getElementById('attachmentsContainer');
     if (attachments.length === 0) {
+        _attStop();   // [indexPage|送出／清空後不應繼續出聲|20261121_1930(HK)]
         container.style.display = 'none';
         container.innerHTML = '';
         return;
@@ -659,13 +693,34 @@ function updateAttachmentsUI() {
         chip.className = 'attachment-chip';
 
         // 圖片：顯示縮圖預覽
+        // [indexPage|主人指示：輸入框上方的截圖 chip 要有放大鏡，一按睇全圖|縮圖外加 .attachment-thumb-wrap 容器與 .attachment-zoom 按鈕，開既有 mokViewImage；無預覽時不加放大鏡|20261122_0325(HK)]
         if (att.type.startsWith('image/')) {
+            const tw = document.createElement('div');
+            tw.className = 'attachment-thumb-wrap';
             const thumb = document.createElement('img');
             thumb.className = 'attachment-thumb';
             if (att.preview) thumb.src = att.preview;
             thumb.alt = att.name;
             thumb.title = att.name;
-            chip.appendChild(thumb);
+            tw.appendChild(thumb);
+            if (att.preview) {
+                const zoom = document.createElement('button');
+                zoom.setAttribute('type', 'button');
+                zoom.className = 'attachment-zoom';
+                zoom.textContent = '🔍';
+                zoom.title = '放大睇全圖';
+                zoom.setAttribute('aria-label', '放大睇全圖：' + att.name);
+                const doZoom = function (ev) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    if (typeof window.mokViewImage === 'function') window.mokViewImage(att.preview, att.name);
+                    else window.open(att.preview, '_blank');
+                };
+                zoom.addEventListener('click', doZoom);
+                thumb.addEventListener('click', doZoom);
+                tw.appendChild(zoom);
+            }
+            chip.appendChild(tw);
         } else {
             const icon = document.createElement('span');
             icon.className = 'attachment-icon';
@@ -703,6 +758,21 @@ function updateAttachmentsUI() {
         }
         info.appendChild(statusEl);
         chip.appendChild(info);
+
+        // [indexPage|主人指示：錄音加到對話框要可以播返|有本機 blob 才加播放鍵；冇 playUrl（如上傳中失敗）就不加，免得按下去爆|20261121_1930(HK)]
+        if (att.playUrl) {
+            const play = document.createElement('button');
+            play.setAttribute('type', 'button');
+            play.className = 'attachment-play';
+            play.textContent = '▶';
+            play.title = '播放這段錄音';
+            play.setAttribute('aria-label', '播放：' + att.name);
+            play.addEventListener('click', function (ev) {
+                ev.preventDefault(); ev.stopPropagation();
+                _attAudioToggle(att.playUrl, play);
+            });
+            chip.appendChild(play);
+        }
 
         const btn = document.createElement('button');
         btn.className = 'remove-attach';
@@ -889,7 +959,7 @@ async function addVideoFrames(file) {
     const wallet = await _walletP;                                  // 抽幀前先看錢夠不夠
     if (wallet && !wallet.unlimited && wallet.tokens < needTokens) {
         try { URL.revokeObjectURL(url); } catch (e) {}
-        alert('「' + file.name + '」需分析 ' + frameCount + ' 幀（約 ' + needTokens + ' tokens），您目前餘額 ' + Math.round(wallet.tokens) + ' tokens，不足。請先充值，或直接截 2~3 張關鍵畫面傳給我 —— 截圖更省、分析更準。');
+        alert('「' + file.name + '」需分析 ' + frameCount + ' 幀（約 ' + needTokens + ' 詞元），您目前餘額 ' + Math.round(wallet.tokens) + ' 詞元，不足。請先充值，或直接截 2~3 張關鍵畫面傳給我 —— 截圖更省、分析更準。');
         return;
     }
     const stamps = [];
@@ -1039,6 +1109,10 @@ async function handleFiles(files) {
 
         attachments.push(att);
 
+        if (kind === 'audio') {
+            // [indexPage|主人指示：錄音加到對話框要可以播返|揀檔加入的音檔同樣可本地播放，不必等上傳完成|20261121_1930(HK)]
+            try { att.playUrl = URL.createObjectURL(file); } catch (e) {}
+        }
         if (kind === 'image') {
             // 圖片：即刻插回光標處；上傳失敗時送出前會自動清掉孤立標記
             att.processing = true;
@@ -1131,6 +1205,28 @@ function _audioChipEl(tag) {
         _audioChipToggle(wrap, info);
     });
     return wrap;
+}
+
+// [indexPage|對話框附件播放鍵|同一時間只播一條；播放前先停 inline 小卡，免得兩條聲重疊|20261121_1930(HK)]
+let _attAudio = null, _attPlayBtn = null;
+function _attAudioToggle(url, btn) {
+    if (_attAudio && _attPlayBtn === btn) {
+        if (_attAudio.paused) { _attAudio.play().catch(function () {}); btn.textContent = '\u23f8'; }
+        else { _attAudio.pause(); btn.textContent = '\u25b6'; }
+        return;
+    }
+    _attStop();
+    if (_chipAudio) { try { _chipAudio.pause(); } catch (e) {} if (_chipWrap && _chipWrap._btn) _chipWrap._btn.textContent = '\u25b6'; }
+    const a = new Audio(url);
+    _attAudio = a; _attPlayBtn = btn;
+    a.addEventListener('ended', function () { btn.textContent = '\u25b6'; });
+    btn.textContent = '\u23f8';
+    a.play().catch(function () { btn.textContent = '\u25b6'; _attAudio = null; _attPlayBtn = null; });
+}
+function _attStop() {
+    if (_attAudio) { try { _attAudio.pause(); } catch (e) {} }
+    if (_attPlayBtn) _attPlayBtn.textContent = '\u25b6';
+    _attAudio = null; _attPlayBtn = null;
 }
 
 function _audioChipToggle(wrap, info) {
@@ -1768,7 +1864,7 @@ async function _livePushSegment(blob, ms) {
     const sec = Math.max(1, Math.round(ms / 1000));
     const filename = '錄音_' + Date.now() + '.' + ext;
     const url = URL.createObjectURL(blob);
-    const att = { name: filename, type: mime, size: blob.size, processing: true, duration: sec };
+    const att = { name: filename, type: mime, size: blob.size, processing: true, duration: sec, playUrl: url };   // [indexPage|主人指示：錄音加到對話框要可以播返|playUrl 存本機 blob，供 chip 播放鍵用|20261121_1930(HK)]
     const tag = '[[🎤' + (audioSeq + 1) + ']]';
     if (_liveInsertTag(tag)) {
         att.inlineTag = tag;
@@ -1852,11 +1948,11 @@ function _liveBtnUI(on) {
     if (!b) return;
     if (on) {
         b.classList.add('recording');
-        b.innerHTML = '🔴 <span class="btn-label">連續對話中</span>';
+        b.innerHTML = '<span class="mok-emo">🔴</span> <span class="btn-label">連續對話中</span>';
         b.title = '連續對話進行中：講完停約 2 秒自動轉文字並送出；按一下關閉';
     } else {
         b.classList.remove('recording');
-        b.innerHTML = '🔁 <span class="btn-label">連續對話</span>';
+        b.innerHTML = '<span class="mok-emo">🔁</span> <span class="btn-label">連續對話</span>';
         b.title = '連續對話：開咪後停頓即自動轉文字並送出（免手動按鍵）';
     }
 }
@@ -1864,7 +1960,9 @@ function _liveBtnUI(on) {
 function _ensureLiveBtn() {
     if (document.getElementById('liveTalkBtn')) return;
     const recBtn = document.getElementById('recordBtn');
-    const box = (recBtn && recBtn.parentNode) || document.querySelector('.btnBox');
+    // [indexPage|2026-11-27|手機版主層只顯示 6 個白名單鍵，動態鍵會被 display:none 吞掉；手機改為放入水晶盤，桌面插入位置不變|20261127_0520(HK)]
+    const plate = (window.innerWidth <= 768) ? document.getElementById('crystalPlate') : null;
+    const box = plate || (recBtn && recBtn.parentNode) || document.querySelector('.btnBox');
     if (!box) return;
     const b = document.createElement('button');
     b.id = 'liveTalkBtn';
@@ -1872,7 +1970,8 @@ function _ensureLiveBtn() {
     b.onclick = () => { _liveToggle(); };
     // [indexPage|連續對話|先插入 DOM 再上文字：_liveBtnUI 用 getElementById 取按鈕，
     //  未插入時取不到 → 實測會變 24×30 無字小方塊|20261115_1632(HK)]
-    if (recBtn) box.insertBefore(b, recBtn); else box.appendChild(b);
+    // [indexPage|2026-11-27|手機入水晶盤；桌面照舊插在錄音鍵前|20261127_0520(HK)]
+    if (plate) box.appendChild(b); else if (recBtn) box.insertBefore(b, recBtn); else box.appendChild(b);
     _liveBtnUI(false);
 }
 
@@ -1962,7 +2061,8 @@ function _speakBtnUI() {
     const b = document.getElementById("liveSpeakBtn");
     if (!b) return;
     const on = _speakOn();
-    b.innerHTML = (on ? "🔊" : "🔇") + " <span class=\"btn-label\">" + (on ? "自動朗讀" : "朗讀關") + "</span>";
+    // [indexPage|2026-11-27|圖示統一包 .mok-emo：無圖示模式會一併隱藏，靠文字交代狀態|20261127_0520(HK)]
+    b.innerHTML = "<span class=\"mok-emo\">" + (on ? "🔊" : "🔇") + "</span> <span class=\"btn-label\">" + (on ? "自動朗讀" : "朗讀關") + "</span>";
     b.classList.toggle("recording", on);
     b.title = on ? "連續對話回覆自動朗讀（按一下關閉）" : "回覆不自動朗讀（按一下開啟）";
 }
@@ -2155,7 +2255,9 @@ function _ensureSpeakBtn() {
     if (document.getElementById("liveSpeakBtn")) return;
     const liveBtn = document.getElementById("liveTalkBtn");
     const recBtn = document.getElementById("recordBtn");
-    const box = (liveBtn && liveBtn.parentNode) || (recBtn && recBtn.parentNode) || document.querySelector(".btnBox");
+    // [indexPage|2026-11-27|手機版此鍵原本被 .btnBox button{display:none} 吞掉，改為放入水晶盤|20261127_0520(HK)]
+    const plate = (window.innerWidth <= 768) ? document.getElementById("crystalPlate") : null;
+    const box = plate || (liveBtn && liveBtn.parentNode) || (recBtn && recBtn.parentNode) || document.querySelector(".btnBox");
     if (!box) return;
     const b = document.createElement("button");
     b.id = "liveSpeakBtn";
@@ -2165,7 +2267,8 @@ function _ensureSpeakBtn() {
         if (!_speakOn()) _speakStop();
         _speakBtnUI();
     };
-    if (liveBtn) box.insertBefore(b, liveBtn.nextSibling); else box.appendChild(b);
+    // [indexPage|2026-11-27|手機入水晶盤；桌面照舊緊貼連續對話鍵|20261127_0520(HK)]
+    if (plate) box.appendChild(b); else if (liveBtn) box.insertBefore(b, liveBtn.nextSibling); else box.appendChild(b);
     _speakBtnUI();
 }
 
@@ -2238,7 +2341,7 @@ async function toggleRecording() {
                 const filename = `錄音_${Date.now()}.${ext}`;
                 const _sec = Math.max(1, Math.round(_ms / 1000));
                 const _url = URL.createObjectURL(blob);
-                const att = { name: filename, type: finalMime, size: blob.size, processing: true, duration: _sec };
+                const att = { name: filename, type: finalMime, size: blob.size, processing: true, duration: _sec, playUrl: _url };   // [indexPage|主人指示：錄音加到對話框要可以播返|playUrl 存本機 blob，供 chip 播放鍵用|20261121_1930(HK)]
                 // [indexPage|長錄音inline定位|改由上限常數決定：預設 0＝所有錄音（≥1 秒）都插 [[🎤N]] 回對話框，保留前文後理|20261029_0310(HK)]
                 if (!AUDIO_INLINE_MAX_SEC || _sec <= AUDIO_INLINE_MAX_SEC) {
                     const _tag = `[[🎤${audioSeq + 1}]]`;
@@ -2436,7 +2539,9 @@ function renderMarkdown(text) {
             const text = msg.querySelector('.message-bubble')?.innerText || '訊息';
             // [idx|語音／截圖訊息標題|優先顯示 STT／vision 文字首 X 字，
             //      原本只有「使用者附加了以下檔案…」開頭，認不出內容|20261029_0045(HK)]
-            const preview = msg.dataset.msgTitle || mediaTitleOfMsg(text) || titlePreviewText(text) || '訊息';   // 批次E：jump-item 標題顯示內文首 X 字
+            // [idx|對話歷史摘要|主人 2026-12-10 11:34(HK)：有 ID 的舊訊息在清單開頭全是「使用者附加了以下檔案…」廢字，
+            //      要的是「邊個對話講咗乜」。索引命中時仍用 msgTitle；索引一失就剝走附件前言再取首 40 字|20261210_1150(HK)]
+            const preview = msg.dataset.msgTitle || mediaTitleOfMsg(text) || titlePreviewText(stripAttachmentPreamble(text)) || '訊息';   // 批次E：jump-item 標題顯示內文首 X 字
             const id = msg.dataset.id || '?';
             const convId = msg.dataset.conv_id || '?';
             const item = document.createElement('div');
@@ -2714,8 +2819,11 @@ function renderAgentList() {
     // 分組摺疊狀態（localStorage 記憶）
     const GROUP_STORE_KEY = 'agentGroupCollapsed_v1';
     let collapsedGroups = {};
-    try { collapsedGroups = JSON.parse(localStorage.getItem(GROUP_STORE_KEY) || '{}'); } catch(e) { collapsedGroups = {}; }
+    let groupStateStored = false; try { const _graw = localStorage.getItem(GROUP_STORE_KEY); if (_graw !== null) { collapsedGroups = JSON.parse(_graw) || {}; groupStateStored = true; } } catch(e) { collapsedGroups = {}; }
+    /* [indexPage|主人指示 2026-11-25：首次開頁名片群組全部收埋；會員自己調過之後一律跟返該狀態|以「有無存過」區分首次與其後；首次只在記憶體摺疊，一撳即整份快照落 localStorage|20261125_2018(香港)] */
+    const isGroupCollapsed = (g) => groupStateStored ? !!collapsedGroups[g] : true;
     const saveGroupState = () => {
+        if (!groupStateStored) { document.querySelectorAll('.agent-group[data-group]').forEach(w => { collapsedGroups[w.dataset.group] = w.classList.contains('collapsed'); }); groupStateStored = true; }
         try { localStorage.setItem(GROUP_STORE_KEY, JSON.stringify(collapsedGroups)); } catch(e) {}
     };
     /* idx|主人指示（2026-11-13 錄音）：側欄不要「⭐ 常用」群組，空間全讓給「🕘 最近對話」|移除 ⓪ 常用群組整段渲染（PIN_LIMIT／PIN_KEY／pHeader／pBody）；mokAgentUseMark 計數函數保留備用，不清 localStorage|20261113_0110(HK) */
@@ -2727,8 +2835,8 @@ function renderAgentList() {
         const t = (s && typeof s.lastActive === 'number') ? s.lastActive : 0;
         return t || ag.last_active || 0;
     };
-    let recentCollapsed = false;
-    try { recentCollapsed = localStorage.getItem(RECENT_KEY) === '1'; } catch (e) {}
+    let recentCollapsed = true;   /* [indexPage|2026-11-25] 首次開頁同群組一樣預設收起；存過就跟返會員自己嘅選擇 */
+    try { const _rv = localStorage.getItem(RECENT_KEY); if (_rv !== null) recentCollapsed = _rv === '1'; } catch (e) {}
     const recentAgents = [...agentList]
         .filter(a => timeOf(a) > 0 && _hit(a))
         .sort((a, b) => timeOf(b) - timeOf(a))
@@ -2768,12 +2876,12 @@ function renderAgentList() {
         if (g !== lastGroup) {
             // 建立可摺疊的分組容器
             groupWrap = document.createElement('div');
-            groupWrap.className = 'agent-group' + (collapsedGroups[g] ? ' collapsed' : '');
+            groupWrap.className = 'agent-group' + (isGroupCollapsed(g) ? ' collapsed' : '');
             groupWrap.dataset.group = g;
 
             const header = document.createElement('div');
             header.className = 'agent-group-header';
-            header.innerHTML = '<span class="agent-group-arrow">' + (collapsedGroups[g] ? '▶' : '▼') + '</span> <span class="agent-group-name">' + escapeHtml(g) + '</span> <span class="agent-group-count"></span>';
+            header.innerHTML = '<span class="agent-group-arrow">' + (isGroupCollapsed(g) ? '▶' : '▼') + '</span> <span class="agent-group-name">' + escapeHtml(g) + '</span> <span class="agent-group-count"></span>';
             header.title = g + '（點擊摺疊/展開）';
             // 顯示該組 agent 數量
             const groupCount = sortedAgents.filter(a => groupOf(a.name) === g).length;
@@ -2792,7 +2900,7 @@ function renderAgentList() {
 
             const body = document.createElement('div');
             body.className = 'agent-group-body';
-            if (collapsedGroups[g] && !_q) body.style.display = 'none';
+            if (isGroupCollapsed(g) && !_q) body.style.display = 'none';
 
             groupWrap.appendChild(header);
             groupWrap.appendChild(body);
@@ -2900,7 +3008,7 @@ async function updateWaAutoTag() {
     
 
 // 在 activateAgent 函數開頭增加對 headerDisplay 和 agentList 的檢查，避免因元素缺失導致異常：
-function updatePageTitle(a){try{var n=String(a==null?"":a).trim();document.title=n?n+"房間":"MOK";}catch(e){}}
+function updatePageTitle(a){try{var n=String(a==null?"":a).trim();document.title=n?n+"房間":"詞元";}catch(e){}}
 // ===== 防呆（2026-10-02 by mokagi說明）=====
 // Cloudflare Access session 過期時 /api/models 會 302 轉往 cloudflareaccess.com（跨域），
 // 跨域轉址無 CORS 標頭 → fetch 直接 reject；若此 reject 進入 Promise.all，會讓 activateAgent
@@ -3018,15 +3126,15 @@ if (headerDisplay) {
                 body: JSON.stringify({ filename: fileName })
             });
             if (!envRes.ok) {
-                console.warn(`[MOK] set_env 未獲准（${envRes.status}），沿用預設設定繼續載入房間`);
+                console.warn(`[詞元] set_env 未獲准（${envRes.status}），沿用預設設定繼續載入房間`);
             } else {
                 const envData = await envRes.json();
                 if (envData && envData.status !== 'ok') {
-                    console.warn('[MOK] set_env 返回錯誤，沿用預設設定：', envData.message || '未知錯誤');
+                    console.warn('[詞元] set_env 返回錯誤，沿用預設設定：', envData.message || '未知錯誤');
                 }
             }
         } catch (e) {
-            console.warn('[MOK] set_env 例外，沿用預設設定繼續：', e);
+            console.warn('[詞元] set_env 例外，沿用預設設定繼續：', e);
         }
 
         // ===== 再並行獲取配置、模型列表和歷史消息 =====
@@ -3065,7 +3173,7 @@ if (headerDisplay) {
         }
 
         // ===== 所有請求成功，開始更新 UI =====
-        currentAgent = agentName;
+        currentAgent = agentName; try { if (currentTool === 'live' && window.renderLiveContent) renderLiveContent(); } catch (eMLS) {}
         try { if (typeof window.MOK_renderQuickQuestions === "function") { window.MOK_renderQuickQuestions(agentName); } else { var _qqT = 0; (function _qqWait(){ _qqT++; if (typeof window.MOK_renderQuickQuestions === "function") { window.MOK_renderQuickQuestions(agentName); } else if (_qqT < 20) { setTimeout(_qqWait, 150); } })(); } } catch (e) { console.warn("quickQuestions", e); }
         // 🔧 記住最後使用的 Agent，刷新後回到同一個 Agent（連同進行中的串流一起續流）
         try { localStorage.setItem('mokagi_last_agent', agentName); } catch (e) {}
@@ -3105,6 +3213,8 @@ if (headerDisplay) {
         const agentInfoBtn = document.getElementById('agentInfoBtn');
         if (agentInfoBtn) {
             agentInfoBtn.textContent = agenticon;
+            agentInfoBtn.dataset.fb = String(agentName || '').slice(0, 2);   /* [indexPage|2026-11-25] 無圖示模式改顯示前兩字，唔會剩一粒空白掣 */
+            if (window.MOK_refreshNoEmoji) window.MOK_refreshNoEmoji();
             agentInfoBtn.title = `查看 ${agentName} 的 Soul / Jobs / Logs`;
         }
 
@@ -3821,10 +3931,10 @@ function buildMessageMetaHtml(opt) {
     var boxStyle = 'background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;';
     var plainStyle = 'background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;';
     return '<button class="copy-msg-btn" data-msg="' + copyAttr + '" style="' + plainStyle + '" title="複製訊息">📋</button> '
-        + '🧠 : ' + esc(S(opt.modelName) || '模型名') + ' '
+        + '🧠 : ' + _mokModelBadgeHtml(opt.copyText, opt.modelName) + ' '
         + '<button class="quote-id-btn" data-conv-id="' + esc(S(convId)) + '" data-msg-id="' + esc(S(msgId)) + '" style="' + boxStyle + '" title="引用對話：點擊＝插入 [ID:] 上下文（可連點累積多條）；Shift+點擊＝精準錨點 [MID:]；Ctrl/Alt+點擊＝複製">[ID:' + esc(S(convId)) + ']</button> '
         + esc(S(opt.agentName)) + ' · ' + esc(S(opt.timeText || new Date().toLocaleString())) + ' · '
-        + '<button style="' + boxStyle + '" onclick="renderTokenStats()" title="HK$' + (price * 1000000) + ' 每百萬詞元 · MOKAGI">~💰$' + S(cost) + '/' + S(toks) + '🧮~</button> '
+        + '<button style="' + boxStyle + '" onclick="renderTokenStats()" title="HK$' + (price * 1000000) + ' 每百萬 詞元 · MOKAGI">~💰$' + S(cost) + '/' + S(toks) + '🧮~</button> '
         + '<button class="like-msg-btn" style="' + plainStyle + '" title="贊好">👍</button> '
         + '<button class="bookmark-msg-btn" data-conv-id="' + esc(S(convId)) + '" style="' + plainStyle + '" title="加入書籤">🔖</button>';
 }
@@ -3840,7 +3950,7 @@ function _mokCleanModelName(n) {
     return _MOK_MODEL_NAME_RE.test(n) ? n : '';
 }
 function _mokMsgModelName(text, knownModel) {
-    var known = _mokCleanModelName(knownModel);
+    var _fb = _mokFallbackInfo(text); if (_fb) return _fb.short + ' ⚠️包底';   /* idx|2026-11-21 19:10(HK)|包底時以實際模型為準，設定值不可冒充 */ var known = _mokCleanModelName(knownModel);
     if (known) return known;
     var m = String(text || '').match(/🧠\s*:\s*[^\n\r]+/g);
     if (m && m.length) {
@@ -3848,6 +3958,38 @@ function _mokMsgModelName(text, knownModel) {
         if (last) return last;
     }
     return '未知（舊訊息）';
+}
+/* idx|2026-11-21 19:10(HK)|回覆徽章要顯示真正產出這句的模型|
+   主模型失敗時 core 會臨時改用包底模型，並在回覆尾附一行
+   〔包底模式：<包底模型>｜主模型失敗（<原因>）｜下一輪仍會先用預設模型〕。
+   舊版徽章只讀設定值／DB model 欄，於是畫面寫 deepseek、實際卻是 nemotron 產出——顯示與事實不符。
+   改法：以回覆內文那段標註為準（由產出方寫入，最可信），徽章顯示包底模型並標 ⚠️包底，
+   hover 交代完整模型名與失敗原因；內文沒有標註時，行為與舊版完全一致。 */
+var _MOK_FB_NOTICE_RE = /〔包底模式：([^｜\n]+)｜([^｜\n]*)｜/;
+function _mokFallbackInfo(text) {
+    var m = String(text === null || text === undefined ? '' : text).match(_MOK_FB_NOTICE_RE);
+    if (!m) return null;
+    var full = String(m[1] || '').trim();
+    if (!full) return null;
+    var reason = String(m[2] || '').trim().replace(/^主模型失敗（/, '').replace(/）$/, '');
+    return { full: full, short: full.replace(/^(openrouter|ollama|deepseek|openai|google|anthropic|azure):/i, '').split('/').pop(), reason: reason };
+}
+function _mokModelBadgeHtml(text, knownModel) {
+    /* idx|2026-11-21 19:20(HK)|本機轉義，不依賴全域：實測 escapeHtml 只存在於另一函式作用域（2351 行），全域 typeof 為 undefined，
+       舊寫法會靜靜退回「完全不轉義」，而本函式的輸入是回覆內文（可被上游內容影響）→ 必須自帶轉義 */
+    var escFn = function (x) {
+        return String(x === null || x === undefined ? '' : x)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    };
+    var fb = _mokFallbackInfo(text);
+    if (!fb) return escFn(_mokMsgModelName(text, knownModel));
+    var recorded = _mokCleanModelName(knownModel);
+    var tip = '本回覆實際由包底模型產出：' + fb.full
+        + (fb.reason ? '\n主模型失敗：' + fb.reason : '')
+        + (recorded ? '\n原記錄模型：' + recorded + '（非本回覆實際使用者）' : '')
+        + '\n包底只用於本次請求，不寫入設定，下一輪仍會先試預設模型';
+    return '<span style="color:#e0b341;cursor:help" title="' + escFn(tip) + '">' + escFn(fb.short) + ' ⚠️包底</span>';
 }
 function _mokCurrentModelName() {
     try { return (modelsList[currentModelIndex] && modelsList[currentModelIndex].name) || '模型名'; } catch (e) { return '模型名'; }
@@ -3963,7 +4105,7 @@ function renderChatMessages(messages) { chatMessagesDiv = document.getElementByI
                         
                     </div>
                 </div>
-                <div class="message-meta"><button class="copy-msg-btn" data-msg="${escapeHtml(_displayText).replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> [#${seqNum}] <button class="quote-id-btn" data-conv-id="${msg.conv_id || msg.id || '?'}" data-msg-id="${msg.id || '?'}" style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;" title="引用對話：點擊＝插入 [ID:] 上下文（可連點累積多條）；Shift+點擊＝精準錨點 [MID:]；Ctrl/Alt+點擊＝複製">[ID:${msg.conv_id || msg.id || '?'}]</button> ${time} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button> <button class="like-msg-btn" data-msg-id="${msg.id || ''}" data-conv-id="${msg.conv_id || msg.id || ''}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="👍 讚好（再按一次取消）｜右鍵或長按＝👎">👍</button> <button class="bookmark-msg-btn" data-conv-id="${msg.conv_id || '?'}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="加入書籤">🔖</button></div>
+                <div class="message-meta"><button class="copy-msg-btn" data-msg="${escapeHtml(_displayText).replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> [#${seqNum}] <button class="quote-id-btn" data-conv-id="${msg.conv_id || msg.id || '?'}" data-msg-id="${msg.id || '?'}" style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;" title="引用對話：點擊＝插入 [ID:] 上下文（可連點累積多條）；Shift+點擊＝精準錨點 [MID:]；Ctrl/Alt+點擊＝複製">[ID:${msg.conv_id || msg.id || '?'}]</button> ${time} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬 詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button> <button class="like-msg-btn" data-msg-id="${msg.id || ''}" data-conv-id="${msg.conv_id || msg.id || ''}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="👍 讚好（再按一次取消）｜右鍵或長按＝👎">👍</button> <button class="bookmark-msg-btn" data-conv-id="${msg.conv_id || '?'}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="加入書籤">🔖</button></div>
             `;
             // 顯示層（indexPage 20261009）：先照原順序放置；整份清單建好後，
             // 再由 _attachInterjectNotes 統一歸位到「它所補充的那一輪」底下。
@@ -4044,15 +4186,15 @@ function renderChatMessages(messages) { chatMessagesDiv = document.getElementByI
             const estimatedTokens = (_realTok !== null) ? _realTok : Math.ceil(totalText.length / 4);
             const estimatedCost = (estimatedTokens * MokAgi_Token_Price_HK).toFixed(6);
             const _tokTitle = (_realTok !== null)
-                ? ('真實用量：token_usage 按回合窗口回填｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬詞元 · MOKAGI')
-                : ('估算值（字數 ÷ 4），帳本無對應記錄｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬詞元 · MOKAGI');
+                ? ('真實用量：token_usage 按回合窗口回填｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬 詞元 · MOKAGI')
+                : ('估算值（字數 ÷ 4），帳本無對應記錄｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬 詞元 · MOKAGI');
             // -------------------------------------------
             // 助手消息
             div.innerHTML = `
                 <div class="round-blocks-container">
                     ${bodyHtml}
                 </div>
-                <div class="message-meta"><button class="copy-msg-btn" data-msg="${content.replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> 🧠 : ${_mokMsgModelName(rawContent, msg.model)} <button class="quote-id-btn" data-conv-id="${msg.conv_id || msg.id || '?'}" data-msg-id="${msg.id || '?'}" style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;" title="引用對話：點擊＝插入 [ID:] 上下文（可連點累積多條）；Shift+點擊＝精準錨點 [MID:]；Ctrl/Alt+點擊＝複製">[ID:${msg.conv_id || msg.id || '?'}]</button> ${currentAgent} · ${time} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button> <button class="like-msg-btn" data-msg-id="${msg.id || ''}" data-conv-id="${msg.conv_id || msg.id || ''}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="👍 讚好（再按一次取消）｜右鍵或長按＝👎">👍</button> <button class="bookmark-msg-btn" data-conv-id="${msg.conv_id || '?'}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="加入書籤">🔖</button></div>
+                <div class="message-meta"><button class="copy-msg-btn" data-msg="${content.replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> 🧠 : ${_mokModelBadgeHtml(rawContent, msg.model)} <button class="quote-id-btn" data-conv-id="${msg.conv_id || msg.id || '?'}" data-msg-id="${msg.id || '?'}" style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;" title="引用對話：點擊＝插入 [ID:] 上下文（可連點累積多條）；Shift+點擊＝精準錨點 [MID:]；Ctrl/Alt+點擊＝複製">[ID:${msg.conv_id || msg.id || '?'}]</button> ${currentAgent} · ${time} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬 詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button> <button class="like-msg-btn" data-msg-id="${msg.id || ''}" data-conv-id="${msg.conv_id || msg.id || ''}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="👍 讚好（再按一次取消）｜右鍵或長按＝👎">👍</button> <button class="bookmark-msg-btn" data-conv-id="${msg.conv_id || '?'}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="加入書籤">🔖</button></div>
             `;
             listEl.appendChild(div);
             // ★ 回填（稚 2026-10-30）：有帳本真數就覆寫徽章，去掉前後「~」估算記號
@@ -4137,7 +4279,7 @@ async function addUserMessageAndSave(content) {
     // -------------------------------
     div.innerHTML = `
         <div class="round-blocks-container"><div class="message-bubble" style="flex:1;">${escapedContent}</div></div>
-        <div class="message-meta"><button class="copy-msg-btn" data-msg="${escapedContent.replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> 輸出已捷斷 ${new Date().toLocaleString()} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button></div>
+        <div class="message-meta"><button class="copy-msg-btn" data-msg="${escapedContent.replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> 輸出已捷斷 ${new Date().toLocaleString()} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬 詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button></div>
     `;
     const copyBtn = div.querySelector('.copy-msg-btn');
     copyBtn.addEventListener('click', copyMsgHandler);
@@ -4170,7 +4312,7 @@ async function addAssistantMessageAndSave(thinkContent, replyContent) {
         <div class="round-blocks-container">
             <div class="message-bubble" style="flex:1;">${renderedContent}</div>
         </div>
-        <div class="message-meta"><button class="copy-msg-btn" data-msg="${content.replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> ${currentAgent} · ${new Date().toLocaleString()} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button></div>
+        <div class="message-meta"><button class="copy-msg-btn" data-msg="${content.replace(/"/g, '&quot;')}" style="background:none;border:none;cursor:pointer;font-size:14px;padding:0 3px;" title="複製訊息">📋</button> ${currentAgent} · ${new Date().toLocaleString()} · <button style="background:#333; color:#4ec9b0; border:1px solid #4ec9b0; border-radius:4px; cursor:pointer; font-size:inherit; padding:0 4px;"  onclick="renderTokenStats()" title="HK$${(MokAgi_Token_Price_HK*1000000)} 每百萬 詞元 · MOKAGI">~💰$${estimatedCost}/${estimatedTokens}🧮~</button></div>
     `;
     const copyBtn = div.querySelector('.copy-msg-btn');
     copyBtn.addEventListener('click', copyMsgHandler);
@@ -4407,7 +4549,7 @@ async function _startThenStreamViaEventSource(message, agent) {
 }
 
 // ══ 2026-10-25 token女：本回合語音（STT／TTS）點數 → 併入訊息費用顯示 ══
-// 背景：語音費用記在 core/billing 的記錄（1 點 ≡ 1 token），不寫 token_usage，
+// 背景：語音費用記在 core/billing 的記錄（1 詞元 ≡ 1 token（匯率不變）），不寫 token_usage，
 //       所以原本那條「字數÷4×單價」永遠看不到語音。這裡在回合開始記時間，
 //       done 時向 /api/billing/audio 取回本回合語音明細與點數。
 const _mokTurnStartByAgent = Object.create(null);
@@ -4427,13 +4569,13 @@ async function _mokAudioBillOfTurn(uid, agent, sinceSec) {
 
 function _mokAudioBillCardHtml(j, pricePerToken, llmTokens, llmReal) {
     const _name = { stt_audio_sec: '🎤 錄音轉文字', tts_char: '🔊 文字轉語音' };
-    const _llmRow = `<tr><td style="padding:2px 8px 2px 0">🧠 語言模型（本回合累計）${llmReal ? "" : "（估算）"}</td><td style="padding:2px 8px 2px 0;text-align:right">${llmTokens} tokens</td><td style="padding:2px 0;text-align:right;color:#4ec9b0">${llmTokens} 點</td></tr>`;
+    const _llmRow = `<tr><td style="padding:2px 8px 2px 0">🧠 語言模型（本回合累計）${llmReal ? "" : "（估算）"}</td><td style="padding:2px 8px 2px 0;text-align:right">${llmTokens} 詞元</td><td style="padding:2px 0;text-align:right;color:#4ec9b0">${llmTokens} 詞元</td></tr>`;
     const rows = _llmRow + (j.items || []).map(function (it) {
         const res = _name[it.resource] || it.resource;
         const qty = (it.resource === 'stt_audio_sec') ? (it.quantity + ' 秒') : (it.quantity + ' 字');
         return '<tr><td style="padding:2px 8px 2px 0">' + res + '</td>' +
                '<td style="padding:2px 8px 2px 0;text-align:right">' + qty + '</td>' +
-               '<td style="padding:2px 0;text-align:right;color:#4ec9b0">' + it.credits + ' 點</td></tr>';
+               '<td style="padding:2px 0;text-align:right;color:#4ec9b0">' + it.credits + ' 詞元</td></tr>';
     }).join('');
     const hkd = (Number(j.credits) || 0) * (pricePerToken || 0);
     return '<div id="mok-audio-bill-card" style="position:fixed;right:18px;bottom:18px;z-index:99999;background:#1b1b1b;' +
@@ -4442,8 +4584,8 @@ function _mokAudioBillCardHtml(j, pricePerToken, llmTokens, llmReal) {
         '<div style="font-weight:700;color:#4ec9b0;margin-bottom:6px">本回合語音帳單</div>' +
         '<table style="border-collapse:collapse;width:100%">' + (rows || '<tr><td>（無明細）</td></tr>') + '</table>' +
         '<div style="margin-top:6px;border-top:1px dashed #444;padding-top:6px;display:flex;justify-content:space-between">' +
-        '<span>合計</span><span style="color:#4ec9b0;font-weight:700">' + (j.credits || 0) + ' 點 ≈ HK$' + hkd.toFixed(6) + '</span></div>' +
-        '<div style="margin-top:4px;color:#8a8f98;font-size:11px;line-height:1.45">＊「語言模型」為本回合內多次模型呼叫的總和；工具輪次愈多，呼叫次數與 token 愈多。</div>' +
+        '<span>合計</span><span style="color:#4ec9b0;font-weight:700">' + (j.credits || 0) + ' 詞元 ≈ HK$' + hkd.toFixed(6) + '</span></div>' +
+        '<div style="margin-top:4px;color:#8a8f98;font-size:11px;line-height:1.45">＊「語言模型」為本回合內多次模型呼叫的總和；工具輪次愈多，呼叫次數與 詞元 愈多。</div>' +
         '<div style="margin-top:6px;text-align:right">' +
         '<button onclick="var c=document.getElementById(\'mok-audio-bill-card\'); if(c) c.remove();" ' +
         'style="background:#333;color:#4ec9b0;border:1px solid #4ec9b0;border-radius:4px;cursor:pointer;padding:0 6px">關閉</button>' +
@@ -4860,6 +5002,8 @@ async function sendUserMessage(content) {
     console.log('[sendUserMessage] 發送 SSE 請求, agent=', currentAgent);
     // 🔧 使用 SSE 作為主要傳輸（繞過 Socket.IO 502），保留 socket.emit 作為 fallback
     sendViaSSE(finalMessage, currentAgent);
+    // [indexPage|墊場音|訊息一送出即排三段填空，任何真實事件即收|20261127_0345(HK)]
+    try { if (typeof MokFiller !== 'undefined') MokFiller.begin(currentAgent, { hasFile: !!window.__mokLastSendHasFile }); } catch (eF) {}
 
     // 🔧 立即標記工作中（不等 stream 事件回傳）
     persistRunningAgent(currentAgent);
@@ -5103,6 +5247,8 @@ function showWorkingIndicator() {
 
 // 隱藏工作中指示器，顯示輸入框
 function hideWorkingIndicator() {
+    // [indexPage|墊場音|收工／超時／中止路徑一律收聲，避免殘留|20261127_0345(HK)]
+    try { if (typeof MokFiller !== 'undefined') MokFiller.stop((typeof currentAgent !== 'undefined') ? currentAgent : ''); } catch (eF3) {}
     try { _mokClearPause((typeof currentAgent !== 'undefined') ? currentAgent : ''); } catch (e) {}
     const indicator = document.getElementById('workingIndicator');
     const inputWrapper = document.getElementById('chatInputWrapper');
@@ -6595,7 +6741,7 @@ async function createFromPath() {
         else if (tool === 'gpu') renderGpuContent();
         else if (tool === '進化') renderEvo();
         else if (tool === 'admin') renderAdminContent();
-        else if (tool === 'room') renderRoomContent();
+        else if (tool === 'live') { if (window.renderLiveContent) renderLiveContent(); } else if (tool === 'room') renderRoomContent();
         else if (tool === 'agent') renderAgentInfo(); else { var _d=(window.__MOK_TOOL_DEFS||{})[tool]; var _pg=(window.__MOK_IFRAME_TOOLS||{})[tool]||(_d&&_d.type==='iframe'?_d.page:'')||TOOL_PAGE_FALLBACK[tool]; if(_pg){var _box=document.getElementById('toolsContent'); if(_box) _box.innerHTML='<'+'iframe src="'+_pg+'" style="width:100%;height:100%;border:none;border-radius:8px;"></'+'iframe>';} }
         window.__MOK_RENDER_FNS = { room: renderRoomContent, search: renderSearchContent, files: renderFilesContent, ascii: renderAsciiContent, monitor: renderMonitorContent, tools: renderToolsContent, tokenstats: renderTokenStats, logs: renderLogsContent, game: rendergame, novnc: renderNovncContent, backup: renderBackupContent, gpu: renderGpuContent, admin: renderAdminContent, agentInfo: renderAgentInfo, agent: renderAgentInfo };
         window.__MOK_IFRAME_TOOLS = window.__MOK_IFRAME_TOOLS || {};
@@ -6619,36 +6765,75 @@ async function createFromPath() {
     window.addEventListener('mok:perm', applyDefaultTool);
     window.addEventListener('mok:toolperm', applyDefaultTool);   // 矩陣載入後再校正一次預設頁
 
-    // 側邊欄拖拽調整寬度
+    /* idx|2026-12-04 19:05(HK)|主人回報：拖分隔線放手後仍在拉（黏住），要亂撳一輪才甩開|
+       真正主因：拖向右邊時游標進入右側工作區的 iframe，之後的 mousemove/mouseup 全部被 iframe 自己的文件吃掉，
+       父頁永遠收不到 → 放手無效；等游標回到父頁，殘留的 mousemove 監聽又繼續拉，於是「黏住」。
+       改法：① 改用 Pointer Events + setPointerCapture（捕捉後事件必定回到手柄，跨 iframe 不漏）
+             ② 拖曳期間蓋一張全屏透明遮罩，連 iframe 都收不到事件
+             ③ Escape／視窗失焦／右鍵／pointercancel 一律強制結束
+             ④ 手柄命中範圍 3px → 10px（視覺仍是細線，只加闊感應區） */
     function initResize() {
-        const leftSidebar = document.getElementById('agentSidebar');
         const rightPanel = document.getElementById('toolsPanel');
         const rightHandle = document.getElementById('right-resize-handle');
-        let startX, startWidth;
+        if (!rightPanel || !rightHandle) return;
 
-        function startDrag(e, isLeft) {
-            startX = e.clientX;
-            startWidth = isLeft ? leftSidebar.clientWidth : rightPanel.clientWidth;
-            document.body.style.userSelect = 'none';
-            document.addEventListener('mousemove', onMouseMove);
-            document.addEventListener('mouseup', onMouseUp);
-            function onMouseMove(e) {
-                const dx = e.clientX - startX;
-                let newWidth = startWidth + (isLeft ? dx : -dx);
-                // 側面板（.tools-panel）的最大可拖動寬度
-                const maxWidth = window.innerWidth * 0.9;
-                newWidth = Math.min(Math.max(newWidth, 60), maxWidth);
-                if (isLeft) leftSidebar.style.width = newWidth + 'px';
-                else rightPanel.style.width = newWidth + 'px';
-            }
-            function onMouseUp() {
-                document.removeEventListener('mousemove', onMouseMove);
-                document.removeEventListener('mouseup', onMouseUp);
-                document.body.style.userSelect = '';
-            }
-            e.preventDefault();
+        const MIN_W = 60;                       // 與原本一致：最窄 60px
+        let dragging = false, startX = 0, startW = 0, pid = null, shield = null;
+
+        function maxW() { return window.innerWidth * 0.9; }   // 與原本一致：最多 90% 視窗寬
+
+        function shieldOn() {
+            if (shield || !document.body) return;
+            shield = document.createElement('div');
+            shield.id = 'mokResizeShield';
+            shield.style.cssText = 'position:fixed;inset:0;z-index:2147483000;cursor:ew-resize;background:transparent;';
+            document.body.appendChild(shield);
         }
-        rightHandle?.addEventListener('mousedown', e => startDrag(e, false));
+        function shieldOff() {
+            if (shield && shield.parentNode) shield.parentNode.removeChild(shield);
+            shield = null;
+        }
+        function onMove(e) {
+            if (!dragging) return;
+            const w = Math.min(Math.max(startW - (e.clientX - startX), MIN_W), maxW());
+            rightPanel.style.width = w + 'px';
+        }
+        function stop() {
+            if (!dragging) return;
+            dragging = false;
+            document.body.style.userSelect = '';
+            document.body.style.cursor = '';
+            window.removeEventListener('pointermove', onMove);
+            window.removeEventListener('pointerup', stop);
+            window.removeEventListener('pointercancel', stop);
+            try { if (pid !== null) rightHandle.releasePointerCapture(pid); } catch (err) {}
+            pid = null;
+            /* 延後一個 tick 移除遮罩：令「拖到底放手＝工作區主導模式」的 mouseup 判定仍然收得到 */
+            setTimeout(shieldOff, 0);
+        }
+
+        rightHandle.addEventListener('pointerdown', function (e) {
+            if (e.button !== 0) return;          // 只認左鍵，右鍵不再誤觸
+            dragging = true;
+            startX = e.clientX;
+            startW = rightPanel.clientWidth;
+            document.body.style.userSelect = 'none';
+            document.body.style.cursor = 'ew-resize';
+            shieldOn();
+            pid = e.pointerId;
+            try { rightHandle.setPointerCapture(pid); } catch (err) {}
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', stop);
+            window.addEventListener('pointercancel', stop);
+        });
+
+        document.addEventListener('keydown', function (e) { if (e.key === 'Escape') stop(); });
+        window.addEventListener('blur', stop);
+        document.addEventListener('contextmenu', function () { stop(); });
+
+        /* 手柄原本 inline opacity:0，令 CSS 的「可拖」提示永遠唔會出現；改為交回 CSS 控制 */
+        if (rightHandle.style.opacity === '0') rightHandle.style.opacity = '';
+        rightHandle.style.touchAction = 'none';
     }
 
     /* idx|2026-11-05 03:00(HK)|工作區主導模式|右側分隔線拖到底放手 → 工作區佔滿、對話變右下浮窗；可縮小／一鍵復原三欄。純新增，不改原有初始化；手機(<=768px)永不啟用| */
@@ -6986,7 +7171,7 @@ async function createFromPath() {
             var posterAttr = m.poster ? ' poster="' + escapeHtml(m.poster) + '"' : '';
             if (t === 'video') {
                 html += '<div class="mok-media mok-media-video">'
-                     + '<video controls preload="metadata" playsinline' + posterAttr + ' src="' + safeUrl + '"></video>'
+                     + '<video controls preload="none" data-mokvid="1" playsinline' + posterAttr + ' src="' + safeUrl + '"></video>'
                      + (alt ? '<div class="mok-media-cap">' + alt + '</div>' : '')
                      + '</div>';
             } else if (t === 'audio') {
@@ -7148,6 +7333,11 @@ async function createFromPath() {
                 for (var _ai = 0; _ai < _actions.length; _ai++) {
                     var _act = _actions[_ai];
                     if (_act.isUrl) { html += _buildActionLinkHtml(_act); continue; }
+                    // [靜|2026-11-29|額度引導] panel 種類：站內開會員面板，不送出訊息、不開新視窗
+                    if (_act.isPanel) {
+                        html += '<button type="button" onclick="MOK_openPanelByAction(this)" data-panel="' + escapeHtml(_act.panel).replace(/"/g, '&quot;') + '" style="background:#d29922;color:#1b1b1b;border:none;border-radius:6px;padding:6px 14px;font-size:0.85rem;font-weight:600;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.4);">' + escapeHtml(_act.label) + '</button>';
+                        continue;
+                    }
                     html += '<button type="button" onclick="sendActionChoice(this)" data-send="' + escapeHtml(_act.send).replace(/"/g, '&quot;') + '" style="background:#1f6feb;color:#fff;border:none;border-radius:6px;padding:6px 14px;font-size:0.85rem;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.4);">' + escapeHtml(_act.label) + '</button>';
                 }
                 html += '</div>';
@@ -7290,7 +7480,7 @@ function _onChatStream(data, channel) {
     // 用物件標記去重：同一事件物件只處理第一次，即使監聽被重複掛載也不會重複輸出。
     if (data && data.__mokStreamHandled) return;
     try { Object.defineProperty(data, '__mokStreamHandled', { value: true, enumerable: false, configurable: true }); }
-    catch (e) { try { data.__mokStreamHandled = true; } catch (e2) {} }
+    catch (e) { try { data.__mokStreamHandled = true; } catch (e2) {} } try { if (window.MokLive) window.MokLive.feed(data); } catch (eML) {}
     // 2026-09-29 架（item1）：優雅重啟通知 —— 後端重啟前廣播，前端顯示提示；連線中斷後會自動續流把答案接回來。
     if (data && data.type === 'server_restart') {
         try { _showRestartNotice(data.content || '服務正在重啟，本輪回覆會自動接續，請稍候…'); } catch (eR) {}
@@ -7307,6 +7497,22 @@ function _onChatStream(data, channel) {
     // 【2026-10-03 稚 A案】SSE 心跳 ping：只代表連線活著（onmessage 已重置停滯看門狗），
     //   不進渲染管線、不計入續流游標，避免重連 after 偏移而漏掉真正的事件。
     if (data && data.type === 'ping') return;
+    // [indexPage|墊場音|只有「真答案」才收：reply/error 收聲；done 收聲後補一句收尾 beat。
+    //  think／tool／狀態／心跳一律繼續填空（舊版任何事件都 pause，常在第一句播 0.1 秒就被切斷）|20261127_0430(靜)]
+    try {
+        if (data && data.agent && typeof MokFiller !== "undefined") {
+            var _ft = data.type;
+            if (_ft === "reply") {
+                MokFiller.pause(data.agent);          // 先收聲，保留工作輪，2.5s 無新內容自動恢復
+            } else if (_ft === "error") {
+                MokFiller.stop(data.agent);
+            } else if (_ft === "done") {
+                var _fr = String(data.final_reply || "");
+                var _waitCue2 = /等待.*補充|請直接補充|繼續碼|需要你補充|人工補充/i.test(_fr);
+                MokFiller.stop(data.agent, { thenPlay: data.superseded ? "" : (_waitCue2 ? "long" : "done") });
+            }
+        }
+    } catch (eF2) {}
     // 🔧 除錯追蹤：記錄每個事件（含 channel / streamFinished / gen），供重複輸出問題分析
     try {
         if (!window.__chatEventLog) window.__chatEventLog = [];
@@ -7502,6 +7708,18 @@ function _onChatStream(data, channel) {
                 thinkHeader.innerText = ` ${agent}回答：`;
             }
         }
+    } else if (data.type === 'backstop') {
+        // 2026-12-08 衍｜主人：「我喺前台完全睇唔到變化」。後端包底一接手就立即推送本事件，
+        //   即場用重寫文字換走串流時已顯示的拒絕原文，並保留頁尾模型名（done 會再帶一次）。
+        try {
+            accumulatedReply[agent] = String(data.content || '');
+            if (rounds[agent] && rounds[agent].length) {
+                var _bsLast = rounds[agent][rounds[agent].length - 1];
+                if (_bsLast) _bsLast.reply = String(data.content || '');
+                _renderRoundBlocks(agent, true);
+            }
+            console.log('🩹 包底接手 → ' + (data.label || '') + '（' + (data.model_name || '') + '）');
+        } catch (eBs) { console.warn('[包底] 前端換字失敗', eBs); }
     } else if (data.type === 'done') {
         // [indexPage|重複事件診斷|有攔截就講出來，否則永遠不知道是哪條通道在重送|20261118_0253(HK)]
         if (_mokEvtDrops[agent]) {
@@ -7589,7 +7807,14 @@ function _onChatStream(data, channel) {
                 } else {
                     const lastRound = rounds[agent][rounds[agent].length - 1];
                     if (lastRound) {
-                        if (reply && !lastRound.reply) lastRound.reply = reply;
+                        // 2026-11-23 稚：拒答包底已改寫本輪回覆 → 必須覆寫畫面上已串流的拒絕原文
+                        if (data.backstop_replace || data.backstop) {
+                            lastRound.reply = reply;
+                            // 2026-12-08 衍：_renderRoundBlocks 在本段之前已先跑一次，lastRound 到這裡才更新，
+                            //   不同步補一次渲染 → 畫面永遠停在串流時的拒絕原文（主人實測「從來冇變」的真因）。
+                            setTimeout(function () { try { _renderRoundBlocks(agent, true); } catch (eR) {} }, 0);
+                        }
+                        else if (reply && !lastRound.reply) lastRound.reply = reply;
                         if (data.model_tag && lastRound.reply && !lastRound.reply.endsWith(data.model_tag)) lastRound.reply += data.model_tag;
                         if (think && !lastRound.think) lastRound.think = think;
                     }
@@ -7617,7 +7842,16 @@ function _onChatStream(data, channel) {
                         var _metaPrice = (typeof MokAgi_Token_Price_HK === 'number' && MokAgi_Token_Price_HK) ? MokAgi_Token_Price_HK : 0;
                         meta.innerHTML = buildMessageMetaHtml({
                             copyText: reply,
-                            modelName: _mokMsgModelName(reply, data.model_name),
+                            modelName: (function () {
+                                var _mn = _mokMsgModelName(reply, data.model_name);
+                                try {
+                                    if (data.backstop) {
+                                        var _bm = String(data.backstop).replace(/^L5m?:/, '');
+                                        if (_bm && _mn.indexOf(_bm) === -1) return _mn + ' → ' + _bm + '（包底）';
+                                    }
+                                } catch (eMn) {}
+                                return _mn;
+                            })(),
                             convId: data.conv_id || '?',
                             agentName: agent,
                             timeText: new Date().toLocaleString(),
@@ -7627,12 +7861,12 @@ function _onChatStream(data, channel) {
                         // ★ P0（稚 2026-10-30）：估算值必須自報估算，唔可以冒充真數
                         try {
                             var _estBtn = meta.querySelector('button[onclick*="renderTokenStats"]');
-                            if (_estBtn) _estBtn.title = '估算值（(思考+回覆)字數 ÷ 4），非真實 token；真值稍後由 token_usage 校正｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬詞元';
+                            if (_estBtn) _estBtn.title = '估算值（(思考+回覆)字數 ÷ 4），非真實 token；真值稍後由 token_usage 校正｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬 詞元';
                         } catch (eEst) {}
                         // innerHTML 會重建按鈕節點 → 立即重綁事件（下方 MutationObserver 保底也會補綁）
                         try { bindMessageActionButtons(); } catch (eBindMeta) {}
 
-                        // ★ 2026-10-25 token女：語音（STT／TTS）費用併入顯示（1 點 ≡ 1 token）
+                        // ★ 2026-10-25 token女：語音（STT／TTS）費用併入顯示（1 詞元 ≡ 1 token（匯率不變））
                         // 語音不寫 token_usage，故回合結束後向 /api/billing/audio 取回本回合語音點數。
                         (async function (_metaEl, _agent, _price, _llmEst) {
                             try {
@@ -7649,7 +7883,7 @@ function _onChatStream(data, channel) {
                                         const _rBtn = _metaEl.querySelector('button[onclick*="renderTokenStats"]');
                                         if (_rBtn) {
                                             _rBtn.textContent = '\uD83D\uDCB0$' + (_llmPts * (_price || 0)).toFixed(6) + '/' + _llmPts + '\uD83E\uDDEE';
-                                            _rBtn.title = '真實用量：token_usage 結算（1 點 ≡ 1 token）｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬詞元 · MOKAGI';
+                                            _rBtn.title = '真實用量：token_usage 結算（1 詞元 ≡ 1 token（匯率不變））｜HK$' + (MokAgi_Token_Price_HK * 1000000) + ' 每百萬 詞元 · MOKAGI';
                                         }
                                     }
                                 } catch (eP0) {}
@@ -7934,6 +8168,7 @@ socket.on('log_line', function(data) {
             else if (hasTextFile) autoMsg = '（已附上文字檔案，請依檔案內容回答）';
             else if (hasFolder) autoMsg = '（已附上資料夾，請先列出檔案清單）';
             else autoMsg = '（已附上檔案，請依內容回答）';
+            try { window.__mokLastSendHasFile = !!(hasAudio || hasImage || hasTextFile || hasFolder); } catch (eF4) {}
             sendUserMessage(msg || autoMsg);
             textarea.value = '';
             textarea.style.height = 'auto';
@@ -9006,28 +9241,169 @@ function loadAgentSoul(container, agentName) {
 
 // 👁 工作報告預覽開關（由 Jobs 面板的報告按鈕呼叫）
 // indexPage|主人回報報告列表眼睛鍵按了無反應|原先靠 btn.parentElement.nextElementSibling 找預覽區；2026-10-19 加置頂時四鍵被包進 span.job-report-actions，兄弟節點變 null 直接 return。改由 closest('.job-report-item') 內找 .job-report-preview，不依賴按鈕在 DOM 的位置（置頂搬移節點後仍有效），並以 computed display 判斷開關|20261019-2309(香港)
+/* idx|2026-12-04 19:10(HK)|主人：報告上面幾層標題擠住睇唔清、一拉下又見唔到個頭|
+   原本把 840px iframe 塞在清單項目裡面 → 清單一條滾動條 + 報告一條滾動條打結，所以一拉就過頭、要慢慢調。
+   改法：按 👁 後改用「沉浸式預覽」——報告佔滿整個工作區內容區，只留一條 34px 頂欄
+         （← 清單 / 檔名 / ↗ 新視窗 / ✖），報告自己那條滾動條成為唯一滾動條，開啟即由頭睇到尾。
+   清單資料、後端、其他工具頁完全不動；冇 agent 分頁容器時自動退回原本寫法。 */
+/* [idx|2026-12-06 19:20(HK)|主人裁示：做 A（nginx 直服），拆走 Blob]
+   整段「一次下載 → Blob 播放」守衛已移除。它換來播放順暢，代價是右鍵另存、複製影片網址、
+   新分頁開啟全部失效（blob: 只屬於建立它的那一頁），且每條片常駐記憶體（同一報告 7 條共 94MB）。
+   播放流暢改由傳輸層解決：nginx 直送（keep-alive + Range + sendfile）；前端只保留 preload 為 none，
+   未按下播放前不抓任何位元組。回滾：取 backups/_tmp_backups/editlock/20261206 的 main.js 備份。 */
+
 function toggleReportPreview(btn) {
+    const src = (btn && btn.dataset && btn.dataset.src) || '';
+    if (!src) return;
     const item = btn.closest ? btn.closest('.job-report-item') : null;
-    const wrap = item ? item.querySelector('.job-report-preview') : null;
-    if (!wrap) return;
-    /* 春 2026-11-15｜減法：清單預設唔建 iframe（幾百份報告＝幾百個 iframe 拖慢首屏），按 👁 才即場建 */
-    let iframe = wrap.querySelector('iframe');
-    if (!iframe) {
-        iframe = document.createElement('iframe');
-        iframe.style.cssText = 'width:100%;height:420px;border:1px solid #3e3e42;border-radius:6px;background:#fff;';
-        wrap.appendChild(iframe);
+    const rel  = (item && item.getAttribute('data-report-rel')) || '';
+    const host = document.getElementById('agentTabContent');
+
+    if (!host) {                      /* 備援：退回原本清單內嵌預覽 */
+        const wrap = item ? item.querySelector('.job-report-preview') : null;
+        if (!wrap) return;
+        let iframe = wrap.querySelector('iframe');
+        if (!iframe) {
+            iframe = document.createElement('iframe');
+            iframe.style.cssText = 'width:100%;height:420px;border:1px solid #3e3e42;border-radius:6px;background:#fff;';
+            wrap.appendChild(iframe);
+        }
+        if (wrap.style.display === 'none' || !wrap.style.display) {
+            if (!iframe.getAttribute('src')) iframe.src = src;
+            wrap.style.display = 'block';
+        } else {
+            wrap.style.display = 'none';
+        }
+        return;
     }
-    if (wrap.style.display === 'none' || !wrap.style.display) {
-        if (iframe && !iframe.getAttribute('src')) iframe.src = btn.dataset.src;
-        // indexPage|主人反映報告預覽太短看不清|預覽 iframe 高度 420px→840px（放大一倍）|202610070019(香港)
-        if (iframe) iframe.style.height = '840px';
-        wrap.style.display = 'block';
-        btn.textContent = '✖';
-        btn.title = '關閉預覽';
-    } else {
-        wrap.style.display = 'none';
-        btn.textContent = '👁';
-        btn.title = '預覽報告';
+
+    let st = document.getElementById('mokReportStage');
+    if (st) {
+        const curFrame = document.getElementById('mokReportStageFrame');
+        if (curFrame && curFrame.getAttribute('src') === src) { closeReportStage(); return; }   /* 再按同一個 👁＝關閉，保留舊習慣 */
+    }
+    if (!st) {
+        host.style.position = 'relative';
+        st = document.createElement('div');
+        st.id = 'mokReportStage';
+        st.style.cssText = 'position:absolute;inset:0;z-index:30;display:flex;flex-direction:column;background:#1e1e1e;';
+
+        const bar = document.createElement('div');
+        bar.style.cssText = 'flex:0 0 auto;display:flex;align-items:center;gap:6px;padding:4px 8px;background:#252526;border-bottom:1px solid #3e3e42;font-size:.74rem;';
+
+        const back = document.createElement('button');
+        back.type = 'button';
+        back.textContent = '← 清單';
+        back.title = '返回工作報告清單（Esc 亦可）';
+        back.style.cssText = 'flex:0 0 auto;background:#2a2a2e;border:1px solid #3e3e42;border-radius:10px;color:#4ec9b0;padding:2px 9px;cursor:pointer;font-size:.74rem;';
+        back.onclick = closeReportStage;
+
+        const name = document.createElement('span');
+        name.id = 'mokReportStageName';
+        name.style.cssText = 'flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#8fd6c4;font-weight:600;';
+
+        const pop = document.createElement('a');
+        pop.id = 'mokReportStagePop';
+        pop.target = '_blank';
+        pop.rel = 'noopener';
+        pop.textContent = '↗';
+        pop.title = '在新視窗開啟';
+        pop.style.cssText = 'flex:0 0 auto;text-decoration:none;background:#2a2a2e;border:1px solid #3e3e42;border-radius:10px;color:#c9a0ff;padding:1px 8px;';
+
+        /* [idx|2026-12-05 04:10(HK)] 主人：預覽頂欄要有「📋 複製完整路徑」「☆ 置頂」兩粒（👁 不必，已在看）。
+           直接複用列表既有 copyReportPath / toggleReportPin，唔另寫一套，免得行為分叉。 */
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'mok-stage-copy';
+        copyBtn.textContent = '📋';
+        copyBtn.title = '複製完整路徑（agent/jobs/…）';
+        copyBtn.style.cssText = 'flex:0 0 auto;width:22px;height:22px;padding:0;background:#2a2a2e;border:1px solid #3e3e42;border-radius:10px;color:#c9a0ff;cursor:pointer;font-size:12px;line-height:1;';
+        copyBtn.onclick = function () { copyReportPath(copyBtn); };
+
+        const pinBtn = document.createElement('button');
+        pinBtn.type = 'button';
+        pinBtn.className = 'mok-stage-pin';
+        pinBtn.textContent = '☆';
+        pinBtn.style.cssText = 'flex:0 0 auto;width:22px;height:22px;padding:0;background:#2a2a2e;border:1px solid #3e3e42;border-radius:10px;color:#9a9a9a;cursor:pointer;font-size:12px;line-height:1;';
+        pinBtn.onclick = function () {
+            toggleReportPin(pinBtn);
+            _paintStagePin(pinBtn, pinBtn.getAttribute('data-agent') || '', pinBtn.getAttribute('data-rel') || '');
+            try { showQuoteToast(pinBtn.textContent === '★' ? '📌 已置頂到清單最上' : '📌 已取消置頂'); } catch (e) {}
+        };
+
+        const x = document.createElement('button');
+        x.type = 'button';
+        x.textContent = '✖';
+        x.title = '關閉預覽';
+        x.style.cssText = 'flex:0 0 auto;background:none;border:none;color:#888;cursor:pointer;font-size:.85rem;';
+        x.onclick = closeReportStage;
+
+        bar.appendChild(back); bar.appendChild(name); bar.appendChild(copyBtn); bar.appendChild(pinBtn); bar.appendChild(pop); bar.appendChild(x);
+
+        const fr = document.createElement('iframe');
+        fr.id = 'mokReportStageFrame';
+        fr.style.cssText = 'flex:1 1 auto;width:100%;min-height:0;border:none;background:#fff;';
+        fr.setAttribute('title', '工作報告預覽');
+
+        st.appendChild(bar); st.appendChild(fr);
+        host.appendChild(st);
+        host.dataset.rpScroll = String(host.scrollTop || 0);   /* 記住清單原本捲到邊，關閉時還原（不鎖 overflow：切去 Soul/Logs 分頁時 stage 會被 innerHTML 清掉，鎖住會殘留） */
+
+        if (!window.__mokReportStageEsc) {
+            window.__mokReportStageEsc = 1;
+            document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeReportStage(); });
+        }
+    }
+    document.getElementById('mokReportStageName').textContent = rel || src;
+    syncReportStageTools(document.getElementById('mokReportStage'), rel);   /* [idx|2026-12-05 04:12(HK)] 換報告（重用 stage）時同步 📋 路徑與 ☆ 狀態 */
+    document.getElementById('mokReportStagePop').href = src;
+    document.getElementById('mokReportStageFrame').src = src;
+}
+
+/* idx|2026-12-04 19:10(HK)|關閉沉浸式報告預覽：移走 stage、還原容器滾動與原本捲動位置，不留殘留遮罩 */
+function closeReportStage() {
+    const st = document.getElementById('mokReportStage');
+    if (st && st.parentNode) st.parentNode.removeChild(st);
+    const host = document.getElementById('agentTabContent');
+    if (host) {
+        host.style.overflow = '';
+        const y = parseInt(host.dataset.rpScroll || '0', 10) || 0;
+        host.scrollTop = y;
+        delete host.dataset.rpScroll;
+    }
+}
+
+/* [idx|2026-12-05 04:12(HK)] 沉浸式預覽頂欄的 📋／☆ 與清單共用同一套資料：
+   agent 由清單容器 data-agent 取（比全域 currentAgent 準，右側工作區可顯示別個 agent），
+   星號狀態直接讀 getJobPins(agent)，唔另存一份，避免兩處不一致。 */
+function _stageAgent(host) {
+    const sec = host && host.querySelector ? host.querySelector('#jobReportSection') : null;
+    const a = (sec && sec.getAttribute('data-agent')) || '';
+    if (a) return a;
+    try { return (typeof currentAgent !== 'undefined' && currentAgent) ? currentAgent : ''; } catch (e) { return ''; }
+}
+function _paintStagePin(btn, agent, rel) {
+    if (!btn) return;
+    let on = false;
+    try { on = !!(agent && rel && getJobPins(agent).indexOf(rel) >= 0); } catch (e) {}
+    btn.textContent = on ? '★' : '☆';
+    btn.title = on ? '取消置頂（現已置頂到清單最上）' : '置頂到清單最上';
+    btn.style.color = on ? '#ffd166' : '#9a9a9a';
+    btn.style.borderColor = on ? '#5a4a1e' : '#3e3e42';
+}
+function syncReportStageTools(stage, rel) {
+    if (!stage) return;
+    const agent = _stageAgent(document.getElementById('agentTabContent'));
+    const copyBtn = stage.querySelector('.mok-stage-copy');
+    const pinBtn = stage.querySelector('.mok-stage-pin');
+    const has = !!(agent && rel);
+    [copyBtn, pinBtn].forEach(function (b) { if (b) b.style.display = has ? '' : 'none'; });
+    if (!has) return;
+    if (copyBtn) copyBtn.setAttribute('data-copypath', agent + '/jobs/' + rel);
+    if (pinBtn) {
+        pinBtn.setAttribute('data-agent', agent);
+        pinBtn.setAttribute('data-rel', rel);
+        _paintStagePin(pinBtn, agent, rel);
     }
 }
 
@@ -9100,6 +9476,45 @@ function getJobPins(agent) {
 function setJobPins(agent, list) {
     localStorage.setItem(jobPinKey(agent), JSON.stringify(Array.from(new Set(list))));
 }
+
+/* [indexPage|主人：報告行要有 🧰 一撳加入右側工作區工具列、可開可關|新增 per-會員右區報告鍵（localStorage 即時＋/api/uiprefs 同步）；刻意不寫共用 static/tools_rt.json，免影響其他會員的工具列|20261125_022500(香港)] */
+const JOB_RT_KEY = 'mok_job_rt';
+function jobRtList() {
+    try { const a = JSON.parse(localStorage.getItem(JOB_RT_KEY) || '[]'); return Array.isArray(a) ? a : []; }
+    catch (e) { return []; }
+}
+function jobRtSave(list) {
+    try { localStorage.setItem(JOB_RT_KEY, JSON.stringify(list)); } catch (e) {}
+}
+function jobRtHas(page) {
+    return jobRtList().some(function (x) { return x && x.page === page; });
+}
+/* 右區鍵定義：沿用 buildPanel1 的 iframe 類型；_rt=1 才會被「已移出右區鍵」清理邏輯正確處理 */
+function jobRtDefs() {
+    return jobRtList().filter(function (x) { return x && x.page; }).map(function (x) {
+        return { id: 'rt:job:' + x.page, icon: '🧰', label: x.label || '報告', type: 'iframe', page: x.page, _rt: 1 };
+    });
+}
+/* 開關：同一份報告只會有一個鍵（以完整 page 為鍵），避免重複
+   [idx|2026-12-01 12:35(HK)|🧰 改用公開版本後，同一份報告不可留兩粒（源路徑＋公開網址）|加入 alias：命中 page＝移出；命中 alias（未升級舊條目）＝就地換成 page】 */
+function jobRtToggle(page, label, alias) {
+    if (!page) return false;
+    const list = jobRtList();
+    let added = true;
+    let hitPage = -1, hitAlias = -1;
+    for (let i = 0; i < list.length; i++) {
+        if (!list[i]) continue;
+        if (list[i].page === page) { hitPage = i; break; }
+        if (alias && list[i].page === alias) hitAlias = i;
+    }
+    if (hitPage >= 0) { list.splice(hitPage, 1); added = false; }
+    else if (hitAlias >= 0) { list[hitAlias] = { page: page, label: label || list[hitAlias].label || '報告' }; }
+    else { list.push({ page: page, label: label || '報告' }); }
+    jobRtSave(list);
+    try { uiPrefsPush({ rtJobs: jobRtList() }, 'rtJobs'); } catch (e) {}
+    if (typeof window.MOK_reloadTools === 'function') { try { window.MOK_reloadTools(); } catch (e) {} }
+    return added;
+}
 // ★ idx|主人指示：置頂一律跟會員，不跟瀏覽器|改為 localStorage 離線快取 ＋ /api/uiprefs 會員同步|202610291230(香港)
 const UIPREFS_PENDING_KEY = 'mokUiPrefsPending_v1';
 const UIPREFS_OWNER_KEY = 'mokUiPrefsOwner_v1';
@@ -9154,6 +9569,7 @@ async function syncUiPrefsFromServer() {
                 }
                 drop.forEach(k => localStorage.removeItem(k));
                 localStorage.removeItem(JOB_PIN_COLLAPSE_KEY);
+                localStorage.removeItem(JOB_RT_KEY);
             } catch (e) {}
             _uiPrefsPendingSet({});
             pending = {};
@@ -9177,10 +9593,22 @@ async function syncUiPrefsFromServer() {
         if (prefs.jobPinCollapsed !== undefined && !pending.jobPinCollapsed) {
             try { localStorage.setItem(JOB_PIN_COLLAPSE_KEY, String(prefs.jobPinCollapsed)); } catch (e) {}
         }
+        /* [indexPage|2026-11-25] 右區報告鍵同樣跟會員：伺服器有就以伺服器為準（含「已全部移出」的空陣列） */
+        if (prefs.rtJobs !== undefined && !pending.rtJobs) {
+            const before = JSON.stringify(jobRtList());
+            jobRtSave(Array.isArray(prefs.rtJobs) ? prefs.rtJobs : []);
+            if (JSON.stringify(jobRtList()) !== before && typeof window.MOK_reloadTools === 'function') {
+                try { window.MOK_reloadTools(); } catch (e) {}
+            }
+        } else if (prefs.rtJobs === undefined) {
+            const localRt = jobRtList();
+            if (localRt.length) uiPrefsPush({ rtJobs: localRt }, 'rtJobs');
+        }
         Object.keys(pending).forEach(k => {
             if (!pending[k]) return;
             if (k.indexOf('jobPins:') === 0) uiPrefsPush({ jobPins: _allLocalJobPins() }, k);
             else if (k === 'jobPinCollapsed') uiPrefsPush({ jobPinCollapsed: localStorage.getItem(JOB_PIN_COLLAPSE_KEY) || '0' }, k);
+            else if (k === 'rtJobs') uiPrefsPush({ rtJobs: jobRtList() }, 'rtJobs');
         });
         try { if (uid) localStorage.setItem(UIPREFS_OWNER_KEY, uid); } catch (e) {}
         const c = document.getElementById('agentTabContent');
@@ -9199,6 +9627,19 @@ function toggleReportPin(btn) {
     uiPrefsPush({ jobPins: _allLocalJobPins() }, 'jobPins:' + agent);
     applyJobReportPins(container, agent);
 }
+/* [indexPage|2026-11-25 02:35(HK)] 重排後幂等重補行內按鈕：🚪（最左）＋🧰（最右）。
+   為何需要：重排只搬節點，但 async 補的 🚪 與先補的 🧰 會因時序落空；
+   集中在這裡補，任何重排路徑（有置頂／無置頂／分組）都統一收口，唔會再「一時見到一時唔見」。 */
+function redecorateJobRows(section) {
+    if (!section) return;
+    try {
+        decorateJobRtButtons(section);
+        if (typeof currentAgent !== "undefined" && currentAgent) {
+            decorateJobEntryButtons(section.closest("#agentTabContent") || section, currentAgent).catch(function () {});
+        }
+    } catch (e) {}
+}
+
 // 依置頂清單重排：置頂項搬入 #jobPinnedArea（可摺疊），其餘照原日期序留在 #jobReportList
 function applyJobReportPins(container, agent) {
     const section = container.querySelector('#jobReportSection');
@@ -9224,12 +9665,13 @@ function applyJobReportPins(container, agent) {
         }
     });
     const pinned = pins.slice().reverse().map(r => byRel[r]).filter(Boolean);
-    if (!pinned.length) { compactJobReports(section); return; }
+    if (!pinned.length) { compactJobReports(section); redecorateJobRows(section); return; }   /* [indexPage|2026-11-25 02:35(HK)] 無置頂同樣會重排，要在 early return 前補掣 */
     const collapsed = localStorage.getItem(JOB_PIN_COLLAPSE_KEY) === '1';
     area.innerHTML = `<div class="job-pin-head" title="點擊展開／收起置頂報告"><span>📌 置頂 · ${pinned.length}</span><span class="job-pin-caret">${collapsed ? '▸' : '▾'}</span></div>`
         + `<div class="job-pin-body" style="display:${collapsed ? 'none' : 'block'};"></div>`;
     const body = area.querySelector('.job-pin-body');
-    pinned.forEach(el => { list.removeChild(el); body.appendChild(el); });
+    /* idx|主人反映置頂報告變全路徑、手機截斷看不清|置頂項搬入置頂區前先套用精簡列（檔名＋資料夾小字），與下面清單同一種顯示|20261124-1630(香港) */
+    pinned.forEach(el => { _jrgCompactRow(el); list.removeChild(el); body.appendChild(el); });
     const head = area.querySelector('.job-pin-head');
     head.addEventListener('click', () => {
         const hidden = body.style.display === 'none';
@@ -9239,6 +9681,7 @@ function applyJobReportPins(container, agent) {
         uiPrefsPush({ jobPinCollapsed: hidden ? '0' : '1' }, 'jobPinCollapsed');
     });
     compactJobReports(section);
+    redecorateJobRows(section);   /* [indexPage|2026-11-25 02:35(HK)] 重排後幂等重補行內按鈕 */
 }
 
 /* ==================== 工作報告：減法精簡列表（春 2026-11-15）====================
@@ -9274,7 +9717,19 @@ function _jrgCompactRow(el) {
     const rel = el.getAttribute("data-report-rel") || "";
     const a = el.querySelector(".job-report-name");
     if (a) {
-        a.textContent = "📄 " + rel.replace(/^\d{4}-\d{2}-\d{2}\//, "");
+        /* [荔枝角窗簾倉|20261123] 檔名放第一行、資料夾放第二行細字。
+           原因：同一資料夾幾份檔（報告.html／.v1.bak.html／.v3.bak.html）開頭完全相同，
+           舊版 nowrap+ellipsis 令四行一模一樣，睇唔到後面分辨位。 */
+        const _rel2 = rel.replace(/^\d{4}-\d{2}-\d{2}\//, "");
+        const _parts = _rel2.split("/");
+        const _file = _parts.pop() || _rel2;
+        const _dir = _parts.join("/");
+        const _esc = function (s) {
+            return String(s).replace(/[&<>"]/g, function (c) {
+                return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&quot;";
+            });
+        };
+        a.innerHTML = "📄 " + _esc(_file) + (_dir ? '<span class="jrg-rel">' + _esc(_dir) + "</span>" : "");
         a.title = rel;
     }
     const meta = el.querySelector(".job-report-meta");
@@ -9347,6 +9802,51 @@ const JOB_ENTRY_BTN_STYLE = "width:20px;height:20px;display:inline-flex;align-it
     + "padding:0;background:#2a2a2e;border:1px solid #3e3e42;border-radius:6px;cursor:pointer;"
     + "font-size:12px;line-height:1;flex:0 0 auto;";
 
+/* [indexPage|主人 2026-11-25 02:35(HK)：開場見唔到🚪、幾秒後🧰又消失] 登記簿快取＋預取：有快取即同步出掣，重排後可幂等重補 */
+const JOB_ENTRY_CACHE_KEY = 'MOK_jobEntryCache_v1';
+const JOB_ENTRY_TTL = 60000;
+let _jobEntryCache = null;
+let _jobEntryFetching = null;
+function jobEntryCacheRead() {
+    if (_jobEntryCache) return _jobEntryCache;
+    try {
+        const raw = sessionStorage.getItem(JOB_ENTRY_CACHE_KEY);
+        if (raw) {
+            const c = JSON.parse(raw);
+            if (c && c.pub) { _jobEntryCache = c; return c; }
+        }
+    } catch (e) {}
+    return null;
+}
+/* 預取：非 admin 會 403 → 回 null，唔寫快取，之後一粒掣都唔加。 */
+function jobEntryPrime(force) {
+    const c = jobEntryCacheRead();
+    if (!force && c && (Date.now() - (c.at || 0)) < JOB_ENTRY_TTL) return Promise.resolve(c);
+    if (_jobEntryFetching) return _jobEntryFetching;
+    _jobEntryFetching = (async function () {
+        try {
+            const r = await fetch('/api/channel_publish?t=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' });
+            if (!r.ok) return null;
+            const pub = ((await r.json()) || {}).publish || {};
+            let entries = [];
+            const r2 = await fetch('/api/channel_entries?t=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' });
+            if (r2.ok) entries = ((await r2.json()) || {}).entries || [];
+            const next = { pub: pub, entries: entries, at: Date.now() };
+            _jobEntryCache = next;
+            try { sessionStorage.setItem(JOB_ENTRY_CACHE_KEY, JSON.stringify(next)); } catch (e) {}
+            return next;
+        } catch (e) { return null; }
+        finally { _jobEntryFetching = null; }
+    })();
+    return _jobEntryFetching;
+}
+/* 發佈／收回成功後即刻作廢快取：唔可以靠 60 秒 TTL，否則重渲染會顯示舊狀態。 */
+function jobEntryInvalidate() {
+    _jobEntryCache = null;
+    try { sessionStorage.removeItem(JOB_ENTRY_CACHE_KEY); } catch (e) {}
+    jobEntryPrime(true);
+}
+
 /* 與後端 _vis_key／頁面清單 vkey 同一口徑：去 domain/query/hash/index.html／尾斜線，補前導斜線，小寫。 */
 function jobEntryKey(u) {
     let p = String(u == null ? "" : u).split("?")[0].split("#")[0];
@@ -9405,15 +9905,169 @@ function jobEntryPaint(btn, url, track) {
     btn.dataset.jobEntryTrack = track || "";
 }
 
-async function jobEntryActivate(btn, href, label) {
-    const old = btn.dataset.jobEntryUrl || "";
-    if (old) {                                   /* 已發佈：單純再抄一次，不重複發佈 */
-        const u = "https://mokagi.com" + (btn.dataset.jobEntryTrack || old);
+/* idx|2026-11-21 16:40(HK)|主人指令：「發佈鍵先唯讀預檢，黃燈時我可親按核准」。
+   預檢＝GET /api/publish_precheck，純讀，不改任何政策；
+   核准＝POST /api/publish_grant，admin-only，只接受後端重算出的 grantable。
+   綠→直接發佈；黃→列出端點等主人親按；紅→講明邊幾支用唔到，只准「仍要發佈」，不准一鍵開權限。 */
+function jobEntryPrecheck(href) {
+    return fetch("/api/publish_precheck?href=" + encodeURIComponent(href),
+        { cache: "no-store", credentials: "same-origin" })
+        .then(function (r) { return r.json(); });
+}
+
+function jobEntryGrant(href, paths) {
+    return fetch("/api/publish_grant", {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ href: href, paths: paths })
+    }).then(function (r) {
+        return r.json().catch(function () { return { ok: false, error: "HTTP " + r.status }; });
+    });
+}
+
+/* 黃／紅燈面板：把每一支端點攤開給主人看，唔用一句「失敗」打發。 */
+function jobEntryPanel(pre) {
+    const ICON = { public: "✅", grantable: "🟡", missing: "⛔", admin: "⛔", member: "⛔", sensitive: "⛔", prefix: "⛔" };
+    const canGrant = (pre.grantable || []).length > 0;
+    const isYellow = pre.verdict === "yellow";
+    return new Promise(function (resolve) {
+        const done = function (v) {
+            if (ov.parentNode) ov.parentNode.removeChild(ov);
+            document.removeEventListener("keydown", onKey);
+            resolve(v);
+        };
+        const onKey = function (e) { if (e.key === "Escape") done("cancel"); };
+        const ov = document.createElement("div");
+        ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px";
+        const box = document.createElement("div");
+        box.style.cssText = "background:#1e1e1e;color:#ddd;border:1px solid #3a3a3a;border-radius:10px;max-width:540px;width:100%;max-height:80vh;overflow:auto;padding:16px;font-size:13px;line-height:1.6";
+        const h = document.createElement("div");
+        h.style.cssText = "font-size:15px;font-weight:600;margin-bottom:6px;color:" + (isYellow ? "#e0a030" : "#ff6b6b");
+        h.textContent = isYellow
+            ? ("🟡 這一頁要開 " + (pre.grantable || []).length + " 支 API 先用到")
+            : ("⛔ 這一頁有 " + (pre.blocked || []).length + " 支 API 用唔到");
+        box.appendChild(h);
+        const sub = document.createElement("div");
+        sub.style.cssText = "color:#999;margin-bottom:10px";
+        sub.textContent = isYellow
+            ? "預檢只讀，未改任何權限。核准只會開下列 🟡 那幾支（P 層）。"
+            : "⛔ 的項目：後端未實作（開了也無效）、已限 admin／會員、敏感詞，或會連頁面用不到的端點一齊開。呢類唔准一鍵開；核准只有效於 🟡 那幾支。";
+        box.appendChild(sub);
+        (pre.endpoints || []).forEach(function (e) {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;gap:6px;padding:2px 0";
+            const ic = document.createElement("span");
+            ic.textContent = ICON[e.state] || "•";
+            const t = document.createElement("span");
+            t.style.cssText = "font-family:ui-monospace,monospace;word-break:break-all";
+            t.textContent = e.path + (e.state === "public" || e.state === "grantable" ? "" : "（" + e.note + "）");
+            row.appendChild(ic); row.appendChild(t);
+            box.appendChild(row);
+        });
+        (pre.warnings || []).forEach(function (w) {
+            const d = document.createElement("div");
+            d.style.cssText = "color:#e0a030;margin-top:6px";
+            d.textContent = "⚠️ " + w;
+            box.appendChild(d);
+        });
+        const bar = document.createElement("div");
+        bar.style.cssText = "display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap";
+        const mk = function (text, val, primary) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.textContent = text;
+            b.style.cssText = "padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px;border:1px solid "
+                + (primary ? "#4ec9b0" : "#555") + ";background:" + (primary ? "#2a5c52" : "transparent")
+                + ";color:" + (primary ? "#dff" : "#bbb");
+            b.addEventListener("click", function () { done(val); });
+            return b;
+        };
+        if (isYellow) {
+            if (canGrant) bar.appendChild(mk("核准並發佈", "grant", true));
+            bar.appendChild(mk(canGrant ? "只發佈" : "仍然發佈", "publish", !canGrant));
+        } else {
+            if (canGrant) bar.appendChild(mk("只核准可開的 " + (pre.grantable || []).length + " 支", "grant", false));
+            bar.appendChild(mk("仍然發佈", "publish", !canGrant));
+        }
+        bar.appendChild(mk("取消", "cancel", false));
+        box.appendChild(bar);
+        ov.appendChild(box);
+        ov.addEventListener("click", function (e) { if (e.target === ov) done("cancel"); });
+        document.addEventListener("keydown", onKey);
+        document.body.appendChild(ov);
+    });
+}
+
+/* idx|主人反映「入口掣只可開、冇得關」|已發佈後撳同一粒掣彈兩選：抄連結／收回（收回＝後端 on:false，公開鏡像移入回收站＋移出入口，30 日內可反悔）|20261124-1632(香港) */
+function jobEntryMenu(url, track) {
+    return new Promise(function (resolve) {
+        const done = function (v) {
+            if (ov.parentNode) ov.parentNode.removeChild(ov);
+            document.removeEventListener("keydown", onKey);
+            resolve(v);
+        };
+        const onKey = function (e) { if (e.key === "Escape") done("cancel"); };
+        const ov = document.createElement("div");
+        ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99999;display:flex;align-items:center;justify-content:center;padding:16px";
+        const box = document.createElement("div");
+        box.style.cssText = "background:#1e1e1e;color:#ddd;border:1px solid #3a3a3a;border-radius:10px;max-width:420px;width:100%;padding:14px;font-size:13px;line-height:1.6";
+        const h = document.createElement("div");
+        h.style.cssText = "font-weight:600;margin-bottom:6px";
+        h.textContent = "🌐 已發佈（未登入可看）";
+        const u = document.createElement("div");
+        u.style.cssText = "color:#8a8a93;word-break:break-all;font-size:12px;margin-bottom:10px";
+        u.textContent = "https://mokagi.com" + (track || url);
+        const bar = document.createElement("div");
+        bar.style.cssText = "display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap";
+        const mk = function (t, v, color) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.textContent = t;
+            b.style.cssText = "padding:6px 12px;border-radius:6px;cursor:pointer;font-size:13px;border:1px solid "
+                + (color || "#555") + ";background:transparent;color:" + (color || "#bbb");
+            b.addEventListener("click", function () { done(v); });
+            return b;
+        };
+        bar.appendChild(mk("🔗 抄連結", "copy", "#4ec9b0"));
+        bar.appendChild(mk("⤺ 收回（下架）", "revoke", "#ff9b9b"));
+        bar.appendChild(mk("取消", "cancel"));
+        box.appendChild(h); box.appendChild(u); box.appendChild(bar);
+        ov.appendChild(box);
+        ov.addEventListener("click", function (e) { if (e.target === ov) done("cancel"); });
+        document.addEventListener("keydown", onKey);
+        document.body.appendChild(ov);
+    });
+}
+
+/* 收回：後端 /api/channel_publish on:false —— 公開鏡像移入回收站、入口移除（30 日內可還原）。 */
+async function jobEntryRevoke(btn, href) {
+    btn.textContent = "⏳";
+    btn.title = "正在收回（鏡像移入回收站、移出入口）…";
+    try {
+        const r = await fetch("/api/channel_publish", {
+            method: "POST", credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ href: href, on: false })
+        });
+        const j = await r.json().catch(function () { return null; });
+        if (!j || !j.ok) {
+            btn.textContent = "⚠️";
+            btn.style.color = "#ff6b6b";
+            btn.title = "收回失敗：" + ((j && j.error) || ("HTTP " + r.status));
+            return;
+        }
+        jobEntryInvalidate();   /* [indexPage|2026-11-25 02:35(HK)] 收回成功：登記簿已變，作廢快取並重抓 */
+        jobEntryPaint(btn, "", "");
         btn.textContent = "✅";
-        await jobEntryCopy(u);
-        setTimeout(function () { jobEntryPaint(btn, old, btn.dataset.jobEntryTrack); }, 1400);
-        return;
+        setTimeout(function () { jobEntryPaint(btn, "", ""); }, 1200);
+    } catch (e) {
+        btn.textContent = "⚠️";
+        btn.style.color = "#ff6b6b";
+        btn.title = "收回失敗：網絡或 API 未就緒（" + e + "）";
     }
+}
+
+async function jobEntryPublish(btn, href, label) {
     btn.textContent = "⏳";
     btn.title = "正在搬到 /static 並生成追蹤碼…";
     try {
@@ -9430,6 +10084,7 @@ async function jobEntryActivate(btn, href, label) {
                 + "\n（no-entry-file＝該資料夾沒有 index.html／report.html／REPORT.html；請改按其中一份報告）";
             return;
         }
+        jobEntryInvalidate();   /* [indexPage|2026-11-25 02:35(HK)] 發佈成功：登記簿已變，作廢快取並重抓 */
         const url = j.url || "";
         let track = "";
         (j.entries || []).forEach(function (e) {
@@ -9446,17 +10101,137 @@ async function jobEntryActivate(btn, href, label) {
     }
 }
 
+async function jobEntryActivate(btn, href, label) {
+    const old = btn.dataset.jobEntryUrl || "";
+    if (old) {                                   /* 已發佈：抄連結／收回 二選一（主人 2026-11-24：入口要可以關） */
+        const act = await jobEntryMenu(old, btn.dataset.jobEntryTrack || "");
+        if (act === "copy") {
+            btn.textContent = "✅";
+            await jobEntryCopy("https://mokagi.com" + (btn.dataset.jobEntryTrack || old));
+            setTimeout(function () { jobEntryPaint(btn, old, btn.dataset.jobEntryTrack); }, 1400);
+        } else if (act === "revoke") {
+            await jobEntryRevoke(btn, href);
+        }
+        return;
+    }
+    btn.textContent = "⏳";
+    btn.title = "唯讀預檢中（唔會改任何權限）…";
+    let pre = null;
+    try { pre = await jobEntryPrecheck(href); } catch (e) { pre = null; }
+    if (!pre || !pre.ok) {                       /* 預檢不可用：退回原行為，但唔假裝檢查過 */
+        await jobEntryPublish(btn, href, label);
+        return;
+    }
+    if (pre.verdict === "green") {               /* 無 API／全部已公開：直接發佈 */
+        await jobEntryPublish(btn, href, label);
+        return;
+    }
+    const act = await jobEntryPanel(pre);
+    if (act === "cancel") { jobEntryPaint(btn, "", ""); return; }
+    if (act === "grant") {
+        btn.textContent = "⏳";
+        btn.title = "核准中…";
+        const g = await jobEntryGrant(href, pre.grantable || []);
+        if (!g || !g.ok) {
+            btn.textContent = "⚠️";
+            btn.style.color = "#ff6b6b";
+            btn.title = "核准失敗：" + ((g && g.error) || "未知") + "（冇任何權限被改）";
+            return;
+        }
+    }
+    await jobEntryPublish(btn, href, label);
+}
+
+/* [indexPage|主人：🧰 一撳加入右側工作區工具列，可開可關|報告行最右補一粒 🧰，狀態即時反映（已在右區＝亮起）|20261125_022500(香港)] */
+const JOB_RT_BTN_STYLE = "width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;"
+    + "padding:0;background:#2a2a2e;border:1px solid #3e3e42;border-radius:6px;"
+    + "cursor:pointer;font-size:12px;line-height:1;flex:0 0 auto;";
+/* 工具列標籤要短：report.html／index.html 取上一層資料夾名，其餘取檔名 */
+function jobRtLabel(rel, href) {
+    const segs = String(rel || href || '').replace(/\/+$/, '').split('/').filter(Boolean);
+    const file = segs.pop() || '';
+    const base = file.replace(/\.html?$/i, '');
+    if (/^(report|index)$/i.test(base) && segs.length) return segs[segs.length - 1];
+    return base || '報告';
+}
+/* [idx|2026-12-01 12:35(HK)|主人：有公開檔就加公開檔，唔好加舊源檔] 報告源路徑 → 右區實際要開的網址。
+   登記簿 key 與後端 _vis_key 同一口徑（jobEntryKey）；有公開版本就用 /static/pub/<slug>/，
+   冇就用回源路徑（與改動前完全一樣）。每次呼叫都重讀快取，發佈／收回後即時反映。 */
+function jobRtPubPage(href) {
+    try {
+        const c = jobEntryCacheRead();
+        const pub = (c && c.pub) || {};
+        const k = jobEntryKey(href);
+        const hit = k ? pub[k] : null;
+        if (hit && hit.url) return hit.url;
+    } catch (e) {}
+    return href;
+}
+function jobRtPaint(btn, page) {
+    const on = jobRtHas(page);
+    const isPub = String(page || '').indexOf('/static/pub/') === 0;
+    btn.textContent = '🧰';
+    btn.style.borderColor = on ? '#4ec9b0' : '#3e3e42';
+    btn.style.color = on ? '#4ec9b0' : '#9a9a9a';
+    btn.title = on ? (isPub ? '已在右側工作區（公開版本 · 按一下移出）' : '已在右側工作區（按一下移出）')
+                   : (isPub ? '加入右側工作區（公開版本）' : '加入右側工作區工具列');
+}
+function decorateJobRtButtons(root) {
+    if (!root) return;
+    /* [idx|2026-12-01 12:35(HK)] 開場登記簿可能未到：先用源路徑畫，取到後自動重畫一次，令 🧰 即時轉為公開網址；失敗（非 admin）維持原狀 */
+    if (!jobEntryCacheRead()) {
+        jobEntryPrime().then(function (c) { if (c) { try { decorateJobRtButtons(root); } catch (e) {} } });
+    }
+    /* dedupe per row only: the container is reused across agents, a container flag would block the 2nd agent */
+    /* 去重只用每一行自己的標記：#agentTabContent 換 agent 時唔會重建 */
+    Array.prototype.forEach.call(root.querySelectorAll('.job-report-row'), function (row) {
+        const a = row.querySelector('.job-report-name');
+        const box = row.querySelector('.job-report-actions');
+        if (!a || !box) return;
+        const href = a.getAttribute('href') || '';
+        if (href.indexOf('/report/') !== 0) return;          /* 只做真報告檔，資料夾行不加 */
+        const wrap = row.closest('[data-report-rel]');
+        const rel = wrap ? (wrap.getAttribute('data-report-rel') || '') : '';
+        const page = jobRtPubPage(href);                      /* [idx|2026-12-01 12:35(HK)] 已公開＝公開網址；未公開＝源路徑 */
+        const oldBtn = box.querySelector('[data-job-rt]');
+        if (oldBtn) {                                         /* 已有：只更新狀態（登記簿後到或剛發佈完），不重複綁事件 */
+            oldBtn.setAttribute('data-job-rt-page', page);
+            jobRtPaint(oldBtn, page);
+            return;
+        }
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'job-icon-btn';
+        btn.setAttribute('data-job-rt', href);
+        btn.setAttribute('data-job-rt-page', page);
+        btn.style.cssText = JOB_RT_BTN_STYLE;
+        jobRtPaint(btn, page);
+        btn.addEventListener('click', function (ev) {
+            ev.preventDefault(); ev.stopPropagation();
+            const p = jobRtPubPage(href);                     /* 每次撳都重算：發佈／收回可能喺面板畫完之後發生 */
+            const added = jobRtToggle(p, jobRtLabel(rel, href), href);
+            btn.setAttribute('data-job-rt-page', p);
+            jobRtPaint(btn, p);
+            try { showQuoteToast(added ? '🧰 已加入右側工作區' : '🧰 已移出右側工作區'); } catch (e) {}
+        });
+        box.appendChild(btn);                                 /* 主人指定：喺 🗑 右邊（即最後一粒） */
+    });
+}
+
 /* 喺 Jobs 面板內容插入之後，逐行（報告／job 資料夾）補一粒 🚪。 */
 async function decorateJobEntryButtons(root, agentName) {
-    if (!root || !agentName || root.querySelector("[data-job-entry]")) return;
+    if (!root || !agentName) return;   /* [indexPage|2026-11-25 02:35(HK)] 去重改為逐行（見下迴圈）：整體 guard 會令任何一行缺掣時永遠補唔返 */
     let pub = {}, entries = [];
-    try {
-        const r = await fetch("/api/channel_publish?t=" + Date.now(), { cache: "no-store", credentials: "same-origin" });
-        if (!r.ok) return;                       /* 403＝非 admin：靜靜收手 */
-        pub = ((await r.json()) || {}).publish || {};
-        const r2 = await fetch("/api/channel_entries?t=" + Date.now(), { cache: "no-store", credentials: "same-origin" });
-        if (r2.ok) entries = ((await r2.json()) || {}).entries || [];
-    } catch (e) { return; }
+    const _cachedEntry = jobEntryCacheRead();
+    if (_cachedEntry) {                          /* [indexPage|2026-11-25 02:35(HK)] 有快取：同步出掣，開場零空窗 */
+        pub = _cachedEntry.pub || {};
+        entries = _cachedEntry.entries || [];
+    } else {
+        const _freshEntry = await jobEntryPrime(true);
+        if (!_freshEntry) return;                /* 403＝非 admin：靜靜收手 */
+        pub = _freshEntry.pub || {};
+        entries = _freshEntry.entries || [];
+    }
 
     const published = function (href) {
         const k = jobEntryKey(href);
@@ -9505,16 +10280,34 @@ async function decorateJobEntryButtons(root, agentName) {
        加一粒半數情況會報錯的掣，唔算減法。|2026-11-21_1530(HK) */
 }
 
+/* [idx|2026-12-06 18:45(HK)|主人：切去 jobs 分頁滑鼠斬十幾秒] 後端為每個報告行都夾一個未用到的隱形 iframe（198 行＝198 個瀏覽上下文）。
+   實測同一段 HTML：無 iframe 解析 3ms；198 個 iframe 要 1167ms（慢 390 倍）；置頂重排再解析一次再 +1700ms。
+   在「解析前」用純字串減法拆走「沒有 src 的空 iframe」；👁 預覽不受影響——toggleReportPreview 本身已支援 iframe 不存在時即場建。 */
+function _jobHtmlTrimFrames(html) {
+    if (!html || html.indexOf('<iframe') < 0) return html;
+    var out = '', rest = String(html), i, end, tag;
+    while ((i = rest.indexOf('<iframe')) >= 0) {
+        end = rest.indexOf('</iframe>', i);
+        if (end < 0) break;
+        tag = rest.slice(i, end + 9);
+        out += rest.slice(0, i) + (tag.indexOf(' src=') >= 0 ? tag : '');
+        rest = rest.slice(end + 9);
+    }
+    return out + rest;
+}
+
 function loadAgentJobs(container, agentName) {
+    jobEntryPrime();   /* [indexPage|2026-11-25 02:35(HK)] 開頁先預取登記簿（背景，不阻塞 socket） */
     socket.emit("get_agent_jobs", { agent: agentName });
     const handler = (data) => {
         socket.off("agent_jobs_result", handler);
         if (data.error) container.innerHTML = `<div style="color:#ff6b6b;">❌ ${data.error}</div>`;
         else {
-            container.innerHTML = data.content || "<div style=\"color:#888;\">(無工作)</div>";
+            container.innerHTML = _jobHtmlTrimFrames(data.content || "<div style=\"color:#888;\">(無工作)</div>");
             applyJobReportPins(container, agentName);
             syncUiPrefsFromServer();
             decorateJobEntryButtons(container, agentName);   /* idx|2026-11-21_1458(HK)：報告／job 行「一鍵發佈＋抄追蹤連結」 */
+            decorateJobRtButtons(container);                  /* [indexPage|2026-11-25 02:25(HK)] 報告行最右補 🧰：一撳加入／移出右側工作區 */
         }
     };
     socket.on("agent_jobs_result", handler);
@@ -9758,31 +10551,141 @@ document.getElementById('attachFileBtn')?.addEventListener('click', () => {
     input.click();
 });
 
-// ===== 🔠 放大字體（水晶盤按鈕）=====
+// ===== 🔠 放大字體（滑動條）=====
+/* [indexPage|主人：三級循環越撓越亂，改為直觀滑動條——左最細、右最大，拖住即時預覽；保留 A/A+/A++ 徽章，兼容舊鍵 chatFontSize(0/1/2)|
+   全體會員共用此鍵，只改前端行為|20261125_1728(HK)] */
 (function initFontSize() {
-    const LEVELS = [
-        { cls: "",   label: "放大字體" },
-        { cls: "font-lg", label: "字體：大" },
-        { cls: "font-xl", label: "字體：特大" }
-    ];
-    let saved = parseInt(localStorage.getItem("chatFontSize") || "0", 10);
-    let level = (isNaN(saved) || saved < 0 || saved >= LEVELS.length) ? 0 : saved;
+    const btn = document.getElementById("fontSizeBtn");
+    if (!btn || btn.dataset.fsBound === "1") return;   // 只綁一次
+    btn.dataset.fsBound = "1";
 
-    function applyFontSize() {
-        document.body.classList.remove("font-lg", "font-xl");
-        if (LEVELS[level] && LEVELS[level].cls) document.body.classList.add(LEVELS[level].cls);
-        const lbl = document.getElementById("fontSizeLabel");
-        if (lbl) lbl.textContent = LEVELS[level].label;
-        const btn = document.getElementById("fontSizeBtn");
-        if (btn) btn.title = LEVELS[level].label;
-        localStorage.setItem("chatFontSize", String(level));
+    const MIN = 1, MAX = 1.65;            // 1＝原狀（.92rem），1.65≈舊「特大」
+    const KEY = "chatFontScale";
+    const clamp = function (v) { v = parseFloat(v); return isNaN(v) ? MIN : Math.min(MAX, Math.max(MIN, v)); };
+
+    function readScale() {
+        const s = parseFloat(localStorage.getItem(KEY));
+        if (!isNaN(s)) return clamp(s);
+        const old = parseInt(localStorage.getItem("chatFontSize") || "0", 10);   // 舊三級兼容
+        return old >= 2 ? 1.55 : old === 1 ? 1.3 : MIN;
     }
 
-    document.getElementById("fontSizeBtn")?.addEventListener("click", () => {
-        level = (level + 1) % LEVELS.length;
-        applyFontSize();
-    });
-    applyFontSize();
+    let scale = readScale();
+    let panel = null, slider = null, pctEl = null;
+    let wsSlider = null, wsPctEl = null, anchorEl = btn;   /* [indexPage|20261211_1410(HK)] 工作區字級：同一面板兩行滑桿 */
+
+    function apply(v, persist) {
+        scale = clamp(v);
+        document.body.style.setProperty("--mok-fs", scale.toFixed(2));
+        const pct = Math.round(scale * 100);
+        btn.setAttribute("data-lvl", scale >= 1.5 ? "2" : scale >= 1.15 ? "1" : "0");
+        btn.title = "字體大小 " + pct + "%（撓一下開滑條）";
+        if (pctEl) pctEl.textContent = pct + "%";
+        if (persist) { try { localStorage.setItem(KEY, scale.toFixed(2)); } catch (e) {} }
+    }
+
+    /* ---- 🗂️ 工作區字級（--mok-ws-fs）：獨立倍率，只影響右側工作區 ---- */
+    /* [indexPage|主人：工作區（工作列表）字太細，要同對話一樣可拉動放大縮小|
+       獨立鍵 wsFontScale；舊式 jobs HTML 的 inline rem 改寫成 calc(rem * var())，
+       每層保留自己的基準值，階級不變、拉桿即時同步；預設 1 與現狀一致|20261211_1410(HK)] */
+    const WS_KEY = "wsFontScale", WS_MIN = 0.9, WS_MAX = 2.0;
+    function clampWs(v) { v = parseFloat(v); return isNaN(v) ? 1 : Math.min(WS_MAX, Math.max(WS_MIN, v)); }
+    let wsScale = clampWs(localStorage.getItem(WS_KEY));
+
+    function applyWs(v, persist) {
+        wsScale = clampWs(v);
+        document.body.style.setProperty("--mok-ws-fs", wsScale.toFixed(2));
+        const pct = Math.round(wsScale * 100);
+        if (wsPctEl) wsPctEl.textContent = pct + "%";
+        const wb = document.getElementById("wsFontBtn");
+        if (wb) wb.title = "工作區字體 " + pct + "%（撳一下拉動）";
+        if (persist) { try { localStorage.setItem(WS_KEY, wsScale.toFixed(2)); } catch (e) {} }
+    }
+
+    // --- 面板：第一次撓才建，不拖慢開頁 ---
+    function buildPanel() {
+        panel = document.createElement("div");
+        panel.id = "fontSliderPanel";
+        panel.innerHTML =
+            '<div class="fsp-head"><span>字體大小</span><span class="fsp-hint">拉動即時預覽</span></div>' +
+            '<div class="fsp-grp">' +
+                '<div class="fsp-lab"><span>💬 對話</span><b id="fspPct">100%</b></div>' +
+                '<div class="fsp-row">' +
+                    '<span class="fsp-a fsp-a-s">A</span>' +
+                    '<input type="range" id="fspRange" min="0" max="65" step="1" aria-label="對話字體大小">' +
+                    '<span class="fsp-a fsp-a-l">A</span>' +
+                '</div>' +
+            '</div>' +
+            '<div class="fsp-grp">' +
+                '<div class="fsp-lab"><span>🗂️ 工作區</span><b id="fspWsPct">100%</b></div>' +
+                '<div class="fsp-row">' +
+                    '<span class="fsp-a fsp-a-s">A</span>' +
+                    '<input type="range" id="fspWsRange" min="0" max="100" step="1" aria-label="工作區字體大小">' +
+                    '<span class="fsp-a fsp-a-l">A</span>' +
+                '</div>' +
+            '</div>' +
+            '<div class="fsp-foot"><button type="button" id="fspReset">還原 100%</button></div>';
+        document.body.appendChild(panel);
+        slider = panel.querySelector("#fspRange");
+        pctEl = panel.querySelector("#fspPct");
+        wsSlider = panel.querySelector("#fspWsRange");
+        wsPctEl = panel.querySelector("#fspWsPct");
+        slider.addEventListener("input", function () { apply(1 + Number(this.value) / 100, true); });
+        wsSlider.addEventListener("input", function () { applyWs(1 + Number(this.value) / 100, true); });
+        panel.querySelector("#fspReset").addEventListener("click", function () {
+            slider.value = "0"; apply(MIN, true);
+            wsSlider.value = "0"; applyWs(1, true);
+        });
+        panel.addEventListener("click", function (e) { e.stopPropagation(); });
+    }
+
+    function positionPanel() {
+        const r = anchorEl.getBoundingClientRect();
+        const w = panel.offsetWidth || 280;
+        let left = r.right - w;
+        left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+        let top = r.bottom + 8;
+        if (top + panel.offsetHeight > window.innerHeight - 8) top = Math.max(8, r.top - panel.offsetHeight - 8);
+        panel.style.left = Math.round(left) + "px";
+        panel.style.top = Math.round(top) + "px";
+    }
+
+    function openPanel(anchor) {
+        if (!panel) buildPanel();
+        anchorEl = anchor || btn;
+        slider.value = String(Math.round((scale - 1) * 100));
+        pctEl.textContent = Math.round(scale * 100) + "%";
+        wsSlider.value = String(Math.round((wsScale - 1) * 100));
+        wsPctEl.textContent = Math.round(wsScale * 100) + "%";
+        panel.classList.add("on");
+        btn.setAttribute("aria-expanded", "true");
+        const wb = document.getElementById("wsFontBtn");
+        if (wb) wb.setAttribute("aria-expanded", "true");
+        positionPanel();
+    }
+    function closePanel() {
+        if (!panel) return;
+        panel.classList.remove("on");
+        btn.setAttribute("aria-expanded", "false");
+        const wb = document.getElementById("wsFontBtn");
+        if (wb) wb.setAttribute("aria-expanded", "false");
+    }
+    function togglePanel(anchor) {
+        if (panel && panel.classList.contains("on")) closePanel(); else openPanel(anchor);
+    }
+
+    btn.setAttribute("aria-expanded", "false");
+    btn.addEventListener("click", function (e) { e.stopPropagation(); togglePanel(); });
+    document.addEventListener("click", function () { closePanel(); });
+    document.addEventListener("keydown", function (e) { if (e.key === "Escape") closePanel(); });
+    window.addEventListener("resize", function () { if (panel && panel.classList.contains("on")) positionPanel(); });
+
+    /* [indexPage|主人：工作區頂欄都要一粒 🔠，喺工作列表隔籬直接拉|同一個面板，只換錨點，不另建 UI|20261211_1410(HK)] */
+    const wsBtn = document.getElementById("wsFontBtn");
+    if (wsBtn) wsBtn.addEventListener("click", function (e) { e.stopPropagation(); togglePanel(wsBtn); });
+
+    apply(scale, false);
+    applyWs(wsScale, false);
 })();
 
         // ===== 綁定 Agent 建立器（模態對話框 + 角色選擇） =====
@@ -10287,7 +11190,32 @@ function showModal(title, content, modalId) {
 let allRoles = [];
 let selectedRoleUrl = '';
 
-function showCreateAgentModal() {
+function showGuestRegisterGate() {
+    if (document.getElementById(`mokGuestGate`)) return;
+    const nxt = encodeURIComponent(location.pathname + location.search);
+    const mask = document.createElement(`div`);
+    mask.id = `mokGuestGate`;
+    mask.style.cssText = `position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:100001;display:flex;align-items:center;justify-content:center;padding:18px;`;
+    mask.innerHTML = `<div style="max-width:min(420px,92vw);background:#1e1f22;border:1px solid rgba(78,201,176,.45);border-radius:14px;padding:20px 18px 16px;box-shadow:0 12px 40px rgba(0,0,0,.6);color:#e6e6e6;text-align:center;font-size:14px;line-height:1.6;">`
+        + `<div style="font-size:1.05rem;font-weight:700;margin-bottom:8px;">建立 Agent 需要先註冊會員</div>`
+        + `<div style="font-size:.86rem;color:#9aa4b2;margin-bottom:16px;">訪客可以聊天、睇公開頻道；建立自己嘅 Agent，就要先開一個會員帳號。</div>`
+        + `<div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">`
+        + `<a href="/register?next=` + nxt + `" style="text-decoration:none;background:#4ec9b0;color:#07110f;border-radius:9px;padding:9px 18px;font-weight:700;">免費註冊</a>`
+        + `<a href="/login?next=` + nxt + `" style="text-decoration:none;background:#2a2f3a;color:#d7dbe2;border:1px solid #3a4150;border-radius:9px;padding:9px 18px;">已有帳號，登入</a>`
+        + `</div>`
+        + `<div data-gate-close style="margin-top:14px;font-size:.8rem;color:#6f7a89;cursor:pointer;">稍後再說</div>`
+        + `</div>`;
+    mask.addEventListener(`click`, (e) => { if (e.target === mask || e.target.closest(`[data-gate-close]`)) mask.remove(); });
+    document.body.appendChild(mask);
+}
+
+/* [indexPage|主人指示 2026-11-25：訪客都見到 ➕，但建立 Agent 必須先註冊會員|未登入撳 ➕ 只彈註冊／登入引導；已登入者流程完全不變|20261125_2020(香港)] */
+async function showCreateAgentModal() {
+    let _logged = !!window.MOK_LOGGED_IN;
+    if (!_logged) {   /* 以 whoami 為準：MOK_LOGGED_IN 由 index.html 非同步寫入，開頁初期可能未定 */
+        try { const _r = await fetch(`/api/whoami`, { credentials: `same-origin` }); const _d = await _r.json(); _logged = !!(_d && _d.logged_in); window.MOK_LOGGED_IN = _logged; } catch (e) {}
+    }
+    if (!_logged) { showGuestRegisterGate(); return; }
     const modal = document.getElementById('createAgentModal');
     if (!modal) return;
     modal.style.display = 'flex';
@@ -10833,7 +11761,7 @@ function refreshHeaderMemberName() {
                 //   後端 /api/member/header 由「用量接駁」補丁回本月真實已用（需重啟 Web 後生效）；
                 //   未生效前退回 /api/token_stats 的累計用量，確保 admin 一定有用量數字可看。
                 if (d.unlimited) {
-                    const _mkTitle = (tag) => 'Token 用量（' + (d.plan_label || '-') + '｜' + (d.month_key || d.month || '') + '）' + tag + '（額度無上限）' + (loggedIn ? ('｜會員：' + uid) : ('｜未登入（臨時 ID：' + uid + '）'));
+                    const _mkTitle = (tag) => '詞元 用量（' + (d.plan_label || '-') + '｜' + (d.month_key || d.month || '') + '）' + tag + '（額度無上限）' + (loggedIn ? ('｜會員：' + uid) : ('｜未登入（臨時 ID：' + uid + '）'));
                     const _u = (typeof d.used === 'number') ? d.used : 0;
                     if (_u > 0) {
                         balLabel.textContent = '🧮 本月 ' + num(_u);
@@ -10857,10 +11785,10 @@ function refreshHeaderMemberName() {
                     }
                 } else {
                     balLabel.textContent = '🧮 ' + num(d.remaining);
-                    balLabel.title = 'Token 用量（' + (d.plan_label || '-') + '｜' + (d.month_key || d.month || '') + '）' + (loggedIn ? ('｜會員：' + uid) : ('｜未登入（臨時 ID：' + uid + '）'));
+                    balLabel.title = '詞元 用量（' + (d.plan_label || '-') + '｜' + (d.month_key || d.month || '') + '）' + (loggedIn ? ('｜會員：' + uid) : ('｜未登入（臨時 ID：' + uid + '）'));
                 }
             }
-            const tbal=document.getElementById('toolsTokenBalance'); if(tbal){ var _tokq=(d.unlimited?'∞':num((d.quota!=null)?d.quota:d.monthly_quota)); if(d.unlimited){ tbal.title = (d.used>0) ? ('token（本月額度 ∞ − 已用 '+num(d.used)+' = 剩餘 ∞）') : 'token（無限方案：額度無上限；用量見上方 🧮）'; } else { var _tokr=num(d.remaining); tbal.title='token（本月額度 '+_tokq+' − 已用 '+num(d.used)+' = 剩餘 '+_tokr+'）'; } } const btn = document.getElementById('headerMoreBtn');
+            const tbal=document.getElementById('toolsTokenBalance'); if(tbal){ var _tokq=(d.unlimited?'∞':num((d.quota!=null)?d.quota:d.monthly_quota)); if(d.unlimited){ tbal.title = (d.used>0) ? ('詞元（本月額度 ∞ − 已用 '+num(d.used)+' = 剩餘 ∞）') : 'token（無限方案：額度無上限；用量見上方 🧮）'; } else { var _tokr=num(d.remaining); tbal.title='詞元（本月額度 '+_tokq+' − 已用 '+num(d.used)+' = 剩餘 '+_tokr+'）'; } } const btn = document.getElementById('headerMoreBtn');
             if (btn) btn.title = loggedIn ? ('會員：' + uid + (d.plan_label ? '｜' + d.plan_label : '')) : ('未登入（臨時 ID：' + uid + '）');
         })
         .catch(() => {});
@@ -11916,6 +12844,15 @@ function addRoomNode(node, agent, parentUl, depth) {
     }
     window.MOK_openMemberPanel = openMemberPanel;   // ★ idx 2026-10-09：供頂端 Token 血條呼叫
 
+    // [靜|2026-11-29|額度引導] 行動鍵 panel:auth → 訪客開登入（/member）、已登入開充值（/recharge）。
+    // 與頂端 Token 血條同一個 memberPanel（iframe），行為一致；不改既有 openMemberPanel。
+    window.MOK_openPanelByAction = function (btn) {
+        var p = (btn && btn.getAttribute && btn.getAttribute('data-panel')) || 'auth';
+        if (!p || p === 'auth') p = (window.MOK_LOGGED_IN === true) ? '/recharge' : '/member';
+        if (typeof window.MOK_openMemberPanel === 'function') { window.MOK_openMemberPanel(p); return; }
+        location.href = p;
+    };
+
     function closeMemberPanel() {
         var panel = document.getElementById('memberPanel');
         if (panel) panel.style.display = 'none';
@@ -12065,11 +13002,31 @@ function addRoomNode(node, agent, parentUl, depth) {
       /* indexPage 2026-10-20：錨點必須與按鈕同層，否則 insertBefore 會把鍵插到 tools-header（面板2 移除後再無同層錨點） */      if (ref && ref.parentNode === container) container.insertBefore(btn, ref); else container.appendChild(btn);
     });
   }
+  /* [indexPage|主人：右區鍵幾個名都只顯示 MOKAGI，睇唔到分別|新增撞名兜底：label 空白或與其他右區鍵撞名時，補「｜檔名」保證每粒可分辨（不猜中文名、不改 tools.json 原鍵、不改可見範圍）|20261130_222500(香港)] */
+  function __rtLabelFix(list) {
+    var cnt = {}, out = [], i, d, lb, pg, parts, name;
+    for (i = 0; i < (list || []).length; i++) {
+      d = list[i] || {}; lb = String(d.label || '').trim();
+      if (lb) cnt[lb] = (cnt[lb] || 0) + 1;
+    }
+    for (i = 0; i < (list || []).length; i++) {
+      d = list[i] || {}; lb = String(d.label || '').trim();
+      if (!lb || cnt[lb] > 1) {
+        pg = String(d.page || '').split('#')[0].split('?')[0].replace(/\/+$/, '');
+        parts = pg.split('/'); name = parts[parts.length - 1] || '工具';
+        name = name.replace(/\.html?$/i, '');
+        d = { id: d.id, icon: d.icon, label: (lb || '工具') + '｜' + name, type: d.type, page: d.page, panel: d.panel, _rt: d._rt };
+      }
+      out.push(d);
+    }
+    return out;
+  }
   function loadToolsJson() {
     return fetch('/static/tools.json', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (data) {
       var base = (data && data.tools) ? data.tools : [];
       return loadRt().then(function (rt) {
-      var arr = base.concat(rt);
+      rt = __rtLabelFix(rt);   /* [indexPage|2026-11-30] 右區鍵撞名兜底；只影響右區，不動 tools.json 原鍵 */
+      var arr = base.concat(rt).concat(jobRtDefs());   /* [indexPage|2026-11-25] 併入會員自己的右區報告鍵 */
       window.__MOK_TOOL_DEFS = {};
       window.__MOK_IFRAME_TOOLS = window.__MOK_IFRAME_TOOLS || {};
       arr.forEach(function (t) {
@@ -12469,7 +13426,7 @@ function addRoomNode(node, agent, parentUl, depth) {
         var inset = (100 - pct) / 2;
         fill.style.left = inset + '%';
         fill.style.right = inset + '%';
-        fill.title = 'Token 剩餘 ' + pct + '%　· 點擊前往充值';
+        fill.title = '詞元 剩餘 ' + pct + '%　· 點擊前往充值';
     }
     function tick() {
         fetch('/api/member/header', { credentials: 'same-origin' })
@@ -12650,8 +13607,31 @@ function addRoomNode(node, agent, parentUl, depth) {
       return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c];
     });
   }
+  /* idx|2026-12-01 12:40(HK)|主人反映左頻道入口顯示成 percent-encoded 路徑（/report/%E9%9F%B3…/index.html）而非標題|
+     資料源 channel_entries.json 部分入口沒有 label，feed 只能沿用 href。前端補一道安全網：
+     解 URL 編碼 → 丟 agent 名／日期／index／鏡像 slug → 取最有意義的一段；正常標題原樣不動。
+     只影響顯示文字，data-href、⭐點擊計數、排序、隱藏與權限判斷一概不動。 */
+  function chLabel(label, href){
+    var s = String(label == null ? "" : label).trim(), h = String(href || "");
+    if(s && !/^(\/|https?:\/\/|www\.)/i.test(s) && !/\.html?$/i.test(s) && !/%[0-9a-f]{2}/i.test(s)) return s;
+    var src = s || h, host = "", m = src.match(/^https?:\/\/([^\/?#]+)/i);
+    if(m){ host = m[1].replace(/^www\./i, ""); src = src.slice(m[0].length); }
+    try { src = decodeURIComponent(src); } catch(e){}
+    var weak = {index:1, report:1, dashboard:1, home:1, untitled:1};
+    var segs = src.split("#")[0].split("?")[0].replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+    if(segs[0] === "static" && segs[1] === "pub") return host || s || h;
+    var last = segs.length ? segs[segs.length - 1].replace(/\.html?$/i, "") : "";
+    if(host) return host + ((last && !weak[last.toLowerCase()]) ? " · " + last : "");
+    if(last && !weak[last.toLowerCase()]) return last;
+    for(var i = segs.length - 2; i >= 0; i--){
+      var g = segs[i];
+      if(weak[g.toLowerCase()] || /^\d{4}-\d{2}-\d{2}$/.test(g) || /^\d{8,}$/.test(g) || /^page-[0-9a-f]+$/i.test(g)) continue;
+      return g;
+    }
+    return host || s || h;
+  }
   function rowHtml(it, star){
-    var tone = it.tone || "#4ec9b0", icon = it.icon || "", label = it.label || it.href || "";
+    var tone = it.tone || "#4ec9b0", icon = it.icon || "", label = chLabel(it.label, it.href) || it.href || "";
     return '<button class="header-dropdown-item ch-item" data-ch="' + esc(keyOf(it)) + '"'
       + ' data-href="' + esc(it.href) + '" style="--tone:' + esc(tone) + ';" title="' + esc(label) + '">'
       + '<span class="ch-ico">' + esc(icon) + '</span>'
@@ -12705,7 +13685,7 @@ function addRoomNode(node, agent, parentUl, depth) {
   function renderList(){
     var d = document.getElementById(DD); if(!d) return;
     var box = d.querySelector(".ch-list"); if(!box || !_list) return;
-    var q = _q.trim().toLowerCase(), used = [], fresh = [], i; var _entKeys = {}, _entRows = [], _ei; for(_ei = 0; _ei < _entries.length; _ei++){ var _e = _entries[_ei] || {}, _eh = String(_e.href || ''), _ek = normPath(_eh); if(!_ek) continue; _entKeys[_ek] = 1; if(isHiddenHref(_eh)) continue; if(q && (String(_e.label || '') + ' ' + _eh).toLowerCase().indexOf(q) < 0) continue; _entRows.push({id: 'entry:' + _eh, icon: _e.icon || '🚪', label: _e.label || _eh, href: ((_e.track && window.MOK_ENTRY_TRACK !== 0) ? _e.track : _eh), tone: '#e0a030'});  /* 2026-11-01 蹤：入口連結自帶追蹤碼（feed 的 track 欄位）；console 設 window.MOK_ENTRY_TRACK=0 即時回退原連結 */ }  /* idx|2026-10-21 06:05(HK)：主人入口集合，次序即 feed.entries */
+    var q = _q.trim().toLowerCase(), used = [], fresh = [], i; var _entKeys = {}, _entRows = [], _ei; for(_ei = 0; _ei < _entries.length; _ei++){ var _e = _entries[_ei] || {}, _eh = String(_e.href || ''), _ek = normPath(_eh); if(!_ek) continue; _entKeys[_ek] = 1; if(isHiddenHref(_eh)) continue; if(q && (String(_e.label || '') + ' ' + _eh).toLowerCase().indexOf(q) < 0) continue; _entRows.push({id: 'entry:' + _eh, icon: _e.icon || '🚪', label: chLabel(_e.label, _eh) || _eh, href: ((_e.track && window.MOK_ENTRY_TRACK !== 0) ? _e.track : _eh), tone: '#e0a030'});  /* 2026-11-01 蹤：入口連結自帶追蹤碼（feed 的 track 欄位）；console 設 window.MOK_ENTRY_TRACK=0 即時回退原連結 */ }  /* idx|2026-10-21 06:05(HK)：主人入口集合，次序即 feed.entries */
     for(i = 0; i < _list.length; i++){
       var it = _list[i]; if(!it || !it.href) continue; if(_entKeys[normPath(it.href)]) continue;  // idx|2026-10-21 06:05(HK)：已在「🚪 入口」組，不重複
       if(isHiddenHref(it.href)) continue;   // idx|2026-10-19 15:05(HK)：主人在頻道清單按「隱藏」的頁面，左頻道不出現
@@ -13118,4 +14098,542 @@ else initWsMobileFocus();
 
 window.wsMobileActive = wsMobileActive;
 
+/* ===== 聊天圖片 → 全圖檢視器 =====
+   [indexPage|主人指示：點截圖要睇得返全圖，唔想開新分頁走失|新增 mokImageViewer（原比例全圖／1:1／新分頁／Esc 關閉），委派點擊只接管聊天訊息區內圖片|20261122_0255(HK)] */
+(function () {
+  "use strict";
+  var OPEN_SEL = ".mok-media-image, .img-chip, .md-body";
+  var vw = null, imgEl = null, nameEl = null, stageEl = null, lastFocus = null, isOpen = false;
+  var bFit = null, bOne = null, bCloseEl = null, aNewEl = null;
 
+  function el(tag, cls, text) {
+    var d = document.createElement(tag);
+    if (cls) d.className = cls;
+    if (text !== undefined && text !== null) d.textContent = text;
+    return d;
+  }
+
+  function mk() {
+    if (vw) return vw;
+    vw = el("div", "mok-imgviewer");
+    vw.setAttribute("role", "dialog");
+    vw.setAttribute("aria-modal", "true");
+    vw.setAttribute("aria-label", "圖片檢視");
+
+    var bar = el("div", "mok-imgviewer-bar");
+    nameEl = el("span", "mok-imgviewer-name");
+    nameEl.setAttribute("data-iv", "name");
+    bar.appendChild(nameEl);
+
+    bFit = el("button", "is-on", "全圖");
+    bFit.type = "button";
+    bFit.setAttribute("data-iv", "fit");
+    bOne = el("button", null, "1:1");
+    bOne.type = "button";
+    bOne.setAttribute("data-iv", "one");
+    aNewEl = el("a", null, "↗ 新分頁");
+    aNewEl.target = "_blank";
+    aNewEl.rel = "noopener noreferrer";
+    aNewEl.setAttribute("data-iv", "newtab");
+    bCloseEl = el("button", null, "✕ 關閉");
+    bCloseEl.type = "button";
+    bCloseEl.setAttribute("data-iv", "close");
+    [bFit, bOne, aNewEl, bCloseEl].forEach(function (n) { bar.appendChild(n); });
+
+    stageEl = el("div", "mok-imgviewer-stage");
+    stageEl.setAttribute("data-iv", "stage");
+    imgEl = el("img");
+    imgEl.setAttribute("data-iv", "img");
+    imgEl.alt = "";
+    stageEl.appendChild(imgEl);
+
+    vw.appendChild(bar);
+    vw.appendChild(stageEl);
+    vw.appendChild(el("div", "mok-imgviewer-hint", "點背景或按 Esc 關閉 · 點圖切換 全圖／1:1"));
+    document.body.appendChild(vw);
+
+    imgEl.addEventListener("error", function () {
+      nameEl.style.color = "#ff8b7a";
+      nameEl.textContent = "⚠ 圖片載入失敗（可能已被清除，或該網址不允許讀取）";
+    });
+    imgEl.addEventListener("click", function (e) {
+      e.stopPropagation();
+      setScale(!vw.classList.contains("is-actual"));
+    });
+    vw.addEventListener("click", function (e) {
+      var act = (e.target && e.target.getAttribute) ? e.target.getAttribute("data-iv") : null;
+      if (act === "close") { close(); return; }
+      if (act === "fit") { setScale(false); return; }
+      if (act === "one") { setScale(true); return; }
+      if (e.target === vw || act === "stage") close();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (!isOpen) return;
+      if (e.key === "Escape") { e.preventDefault(); close(); }
+    });
+    return vw;
+  }
+
+  function setScale(actual) {
+    if (!vw) return;
+    vw.classList.toggle("is-actual", !!actual);
+    if (bFit) bFit.classList.toggle("is-on", !actual);
+    if (bOne) bOne.classList.toggle("is-on", !!actual);
+    if (stageEl) { stageEl.scrollTop = 0; stageEl.scrollLeft = 0; }
+  }
+
+  function open(src, name) {
+    if (!src) return;
+    mk();
+    lastFocus = document.activeElement;
+    nameEl.style.color = "";
+    nameEl.textContent = name || "圖片";
+    imgEl.alt = name || "圖片";
+    imgEl.src = src;
+    if (aNewEl) aNewEl.href = src;
+    setScale(false);
+    vw.classList.add("is-open");
+    isOpen = true;
+    document.documentElement.classList.add("mok-imgviewer-lock");
+    try { bCloseEl.focus(); } catch (e) {}
+  }
+
+  function close() {
+    if (!vw || !isOpen) return;
+    isOpen = false;
+    vw.classList.remove("is-open");
+    vw.classList.remove("is-actual");
+    try { imgEl.removeAttribute("src"); } catch (e) {}
+    document.documentElement.classList.remove("mok-imgviewer-lock");
+    try { if (lastFocus && lastFocus.focus) lastFocus.focus(); } catch (e) {}
+  }
+
+  window.mokViewImage = open;
+  window.mokCloseImageViewer = close;
+
+  /* 委派（capture）：先於 .img-chip 原有的新分頁行為，避免同時彈窗 */
+  document.addEventListener("click", function (e) {
+    var t = e.target;
+    if (!t || t.tagName !== "IMG" || !t.closest) return;
+    if (t.getAttribute("data-iv") === "img") return;
+    if (!t.closest(OPEN_SEL)) return;
+    if (!t.closest("#chatMessages")) return;
+    var src = t.currentSrc || t.getAttribute("src") || "";
+    if (!src) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var nm = (t.getAttribute("alt") || "").trim();
+    if (!nm || nm === "圖片" || /^image$/i.test(nm)) {
+      try { nm = decodeURIComponent((new URL(src, location.href)).pathname.split("/").pop() || ""); } catch (err) { nm = ""; }
+    }
+    if ((nm || "").toLowerCase() === "image") nm = "";
+    open(src, nm);
+  }, true);
+})();
+
+(function () {
+  var root = document.documentElement;
+  function syncVP() {
+    var vv = window.visualViewport;
+    var vh = vv ? vv.height : window.innerHeight;
+    if (vh) root.style.setProperty('--mok-vh', Math.round(vh) + 'px');
+    var inset = 0;
+    var scale = vv ? (vv.scale || 1) : 1;
+    if (vv && Math.abs(scale - 1) < 0.02) {
+      inset = window.innerHeight - (vv.height + vv.offsetTop);
+    }
+    root.style.setProperty('--mok-kb-inset', (inset > 80 ? Math.round(inset) : 0) + 'px');
+  }
+  syncVP();
+  window.addEventListener('resize', syncVP);
+  window.addEventListener('orientationchange', function () { setTimeout(syncVP, 250); });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', syncVP);
+    window.visualViewport.addEventListener('scroll', syncVP);
+  }
+})();
+
+
+/* ============================================================
+   墊場音（filler beats）
+   [indexPage|主人 2026-11-27 指示：頁面回覆前的填空音，工作輪期間先頂住，令對話不冷場|
+    新增 MokFiller：送出即排程、首個真實事件即收、三段節奏（自適應首段）、靜音鍵、首次手勢解鎖播放|20261127_0345(HK)]
+   ------------------------------------------------------------
+   設計要點（2026-11-26 靜修訂，對應實碼，不再寫理想值）：
+   1) 首句延遲＝上次「真回覆抵達」延遲的一半，夾 400–1800ms。刻意早於上次延遲，
+      確保回覆到達前已有聲音；舊版 lat<1200 → 1500 且每次 stop 都把門檻推更晚，自我強化到不出聲。
+   2) 續播（2026-11-27 主人投訴「太煩」後改）：一句播完 → 留白 2.5s 起、逐句拉長至 12s
+      → 下一句；輪播 wait／more／almost／think 四句，句句不同；最多 8 句就收，
+      之後留白等真回覆。舊版 0.15s 硬接、wait／almost 兩句無限交替，長等待會很吵。
+   3) 只有「真答案」才收：reply／error／done。think／tool／狀態／心跳一律繼續填空。
+      舊版任何事件都 pause，第一句常播 0.1 秒就被切斷。
+   4) 收聲先 220ms 淡出，避免硬切的斷音。
+   5) 八句全部用得上：ok／check（首句）、wait／more／almost／think（輪播）、long（等你補充）、done（收尾）。
+   6) 文字與聲音同時出：靜音／聽障者一樣看到文字。
+   ============================================================ */
+var MokFiller = (function () {
+    var DIR = 'static/filler/';
+    // [indexPage|主人 2026-11-28 指示：各 agent 要用返自己聲底做墊場音|
+    //  新增 per-agent 聲底包：static/filler/<agent>/<key>.mp3，以 HEAD 探測是否存在；
+    //  該 agent 無自己包 -> 回退全域包，行為與舊版完全一致|20261128_0415(HK)]
+    var NO_PACK = Object.create(null);   // 試過 404 的 agent：記住，不再重試
+    var PHRASES = {
+        ok:     '收到，我即刻開始做。',
+        check:  '等我睇下啲資料先。',
+        wait:   '呢個要少少時間，你等我一陣。',
+        almost: '差啲喇，再等一等。',
+        more:   '仲有少少，唔好急。',
+        think:  '我睇緊，稍等一陣。',
+        done:   '搞好喇，我講返你聽。',
+        long:   '我睇完喇，有幾樣嘢想你決定。'
+    };
+    var MUTE_KEY = 'mok_filler_mute';
+    var LAT_KEY  = 'mok_filler_lat';
+    var VOL = 0.72;
+    // 音檔版本：換聲後必須變，否則瀏覽器會一直播快取的舊聲（主人 2026-11-27 投訴聲音不是靜）
+    var VER = '20261128a';
+    var GAP = 150;              // 極短間隔（收尾 beat 用）
+    // 填充輪播：4 句輪替，句句不同，不會連續播同一句
+    var POOL = ['wait', 'more', 'almost', 'think'];
+    // 句與句之間留白：首句後 0.7s 立即接第二句（保證不會只播一句），其後逐句拉長到 12s
+    var SIL = [300, 900, 1600, 2400, 3600, 5000, 7000, 9000, 9000, 12000, 12000, 15000, 15000, 15000];
+    var MAX_BEATS = 14;          // 最多填 8 句就收，之後留白等真回覆（長等待不再無限叫）
+    var FADE_MS = 220;          // 收聲淡出，避免硬 pause 的「咔嚓」斷音
+    var MAX_RUN_MS = 300000;    // 單輪最多填 5 分鐘，之後交回真回覆／指示器
+    var CLOSING_BEAT = true;    // 收尾 beat（done／long）；若日後開「回覆自動朗讀」嫌重疊，改 false 即可
+    var _audio = {}, _raw = {}, _runs = {}, _unlocked = false;
+
+    function _muted() {
+        try {
+            var v = localStorage.getItem(MUTE_KEY);
+            // 未設定過：admin 預設開；其他會員預設關（不替別人決定要唔要聲，可自行開啟）
+            if (v === null) return !window.MOK_IS_ADMIN;
+            return v === '1';
+        } catch (e) { return false; }
+    }
+    function _latency() {
+        try { return parseFloat(localStorage.getItem(LAT_KEY) || '0') || 0; } catch (e) { return 0; }
+    }
+    function _setLatency(ms) {
+        try {
+            if (!(ms > 0)) return;
+            var prev = _latency();
+            var next = prev ? Math.round(prev * 0.6 + ms * 0.4) : Math.round(ms);
+            localStorage.setItem(LAT_KEY, String(Math.max(300, Math.min(120000, next))));
+        } catch (e) {}
+    }
+    // 首句延遲＝上次「真回覆抵達」延遲的一半，夾在 400–1800ms。
+    // 刻意早於上次延遲：回覆到達前要先有聲音，否則等於沒播。
+    // （舊版 lat<1200 → 1500ms，比回覆還遲，且每次 stop 都把門檻推得更晚 → 自我強化到完全不出聲）
+    function _firstDelay() {
+        var lat = _latency();
+        if (!lat) return 450;
+        return Math.max(400, Math.min(900, Math.round(lat * 0.4)));
+    }
+    function _packDir(agent) {
+        // 未知先試個人包；404 由 _probe／error 記入 NO_PACK，即回退全域包
+        return (agent && !NO_PACK[agent]) ? DIR + encodeURIComponent(agent) + '/' : DIR;
+    }
+    function _url(agent, k) { return _packDir(agent) + k + '.mp3?v=' + VER; }
+    // 送出時先 HEAD 探一次（本地 2ms），避免首句用錯包／白播一次
+    function _probe(agent) {
+        if (!agent || agent in NO_PACK) return;
+        try {
+            fetch(_url(agent, 'ok'), { method: 'HEAD', cache: 'no-cache' })
+                .then(function (r) { if (!r.ok) NO_PACK[agent] = 1; })
+                .catch(function () { NO_PACK[agent] = 1; });
+        } catch (e) {}
+    }
+    // 保險網：真係 404 時即刻換回全域包，同一 agent 只換一次
+    function _fallback(agent, k, a) {
+        if (!agent) return;
+        NO_PACK[agent] = 1;            // 記住：之後新開的音源直接走全域包
+        try {                          // 已建立的音源即場換 src（可重入，probe 先到都不怕）
+            var g = _url(null, k);
+            if (a.getAttribute('src') !== g) { a.setAttribute('src', g); a.load(); }
+        } catch (e) {}
+    }
+    function _rawEl(k) {
+        if (_raw[k]) return _raw[k];
+        var a = new Audio(_url(null, k));
+        a.preload = 'auto';
+        a.volume = VOL;
+        _raw[k] = a;
+        return a;
+    }
+    // per-agent 音源：兩個 agent 同時等，不會搶同一個 <audio> 而互相打斷
+    function _el(agent, k) {
+        var id = agent + '\u0001' + k;
+        if (_audio[id]) return _audio[id];
+        var a = new Audio(_url(agent, k));
+        a.preload = (k === 'wait' || k === 'more' || k === 'almost' || k === 'think') ? 'auto' : 'metadata';
+        a.volume = VOL;
+        a.addEventListener('error', function () { _fallback(agent, k, a); });
+        _audio[id] = a;
+        return a;
+    }
+    // 瀏覽器自動播放政策：第一次手勢時靜音播 0.01 秒以解鎖，之後計時器才播得聲
+    function _unlock() {
+        if (_unlocked) return;
+        _unlocked = true;
+        ['ok', 'wait', 'more', 'almost', 'think'].forEach(function (k) {
+            var a = _rawEl(k), v = a.volume;
+            try {
+                a.volume = 0;
+                var p = a.play();
+                if (p && p.then) {
+                    p.then(function () { try { a.pause(); a.currentTime = 0; a.volume = v; } catch (e) {} })
+                     .catch(function () { a.volume = v; });
+                } else {
+                    a.pause(); a.currentTime = 0; a.volume = v;
+                }
+            } catch (e) { a.volume = v; }
+        });
+    }
+    function _bubble(agent, key) {
+        var host = (typeof currentAssistantDiv !== 'undefined' && currentAssistantDiv[agent])
+            ? currentAssistantDiv[agent].querySelector('.think-container') : null;
+        if (!host) host = document.getElementById('message-list');
+        if (!host) return;
+        var old = host.querySelector('.filler-beat');
+        if (old) old.remove();
+        var box = document.createElement('div');
+        box.className = 'filler-beat';
+        box.dataset.agent = agent;
+        var dot = document.createElement('span'); dot.className = 'filler-dot';
+        var txt = document.createElement('span'); txt.className = 'filler-text';
+        txt.textContent = PHRASES[key] || '';
+        box.appendChild(dot); box.appendChild(txt);
+        host.appendChild(box);
+        setTimeout(function () {
+            box.classList.add('filler-out');
+            setTimeout(function () { if (box.parentNode) box.remove(); }, 300);
+        }, 3600);
+    }
+    function _playPhrase(agent, key, cb) {
+        var a = _el(agent, key);
+        var fin = false, wd = null;
+        function end() {
+            if (fin) return;
+            fin = true;
+            try { a.removeEventListener("ended", end); } catch (e) {}
+            if (wd) clearTimeout(wd);
+            if (cb) { try { cb(); } catch (e) {} }
+        }
+        try { a.addEventListener("ended", end); } catch (e) {}
+        wd = setTimeout(end, 15000);
+        try {
+            a.addEventListener("loadedmetadata", function once() {
+                a.removeEventListener("loadedmetadata", once);
+                if (wd) clearTimeout(wd);
+                wd = setTimeout(end, Math.ceil((a.duration || 3) * 1000) + 1500);
+            });
+        } catch (e) {}
+        try {
+            a.pause(); a.currentTime = 0; a.volume = VOL;
+            var p = a.play();
+            if (p && p.catch) p.catch(function () { setTimeout(end, 1200); });
+        } catch (e) { setTimeout(end, 1200); }
+    }
+    // 收聲：先 220ms 淡出再 pause＋歸零，不會有硬切的「咔嚓」斷音
+    function _fadeOut(agent) {
+        var pre = agent + "\u0001";
+        Object.keys(_audio).forEach(function (id) {
+            if (id.indexOf(pre) !== 0) return;
+            var a = _audio[id];
+            if (a.paused) return;
+            var v0 = a.volume, i = 0, steps = 6;
+            var t = setInterval(function () {
+                i++;
+                try { a.volume = Math.max(0, v0 * (1 - i / steps)); } catch (e) {}
+                if (i >= steps) {
+                    clearInterval(t);
+                    try { a.pause(); a.currentTime = 0; a.volume = VOL; } catch (e) {}
+                }
+            }, Math.max(20, Math.round(FADE_MS / steps)));
+        });
+    }
+    function _killBubble(agent) {
+        var list = document.querySelectorAll(".filler-beat");
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].dataset.agent === agent) {
+                (function (b) {
+                    b.classList.add("filler-out");
+                    setTimeout(function () { if (b.parentNode) b.remove(); }, 300);
+                })(list[i]);
+            }
+        }
+    }
+    // 下一句：首句 ok／check，其後 wait／more／almost／think 四句輪替（句句不同）
+    function _nextKey(run) {
+        if (run.idx === 0) { run.idx = 1; return run.firstKey; }
+        return POOL[(run.idx++ - 1) % POOL.length];
+    }
+    // 填空迴圈：一句播完 → 0.15s 呼吸 → 下一句，直到真回覆／收工／滿 5 分鐘
+    function _pump(agent, run) {
+        if (_runs[agent] !== run || run.stopped || run.paused) return;
+        if (Date.now() - run.t0 > MAX_RUN_MS) return;
+        if (run.beats >= MAX_BEATS) return;          // 播夠就停，不再無限循環
+        var wi = document.getElementById("workingIndicator");
+        if (wi && getComputedStyle(wi).display === "none") return;
+        var key = _nextKey(run);
+        run.beats += 1;
+        _bubble(agent, key);
+        _playPhrase(agent, key, function () {
+            if (_runs[agent] !== run || run.stopped || run.paused) return;
+            // 留白逐句拉長：700 → 1800 → 3000 → 4500 … 最長 12000ms
+            var gap = SIL[Math.min(run.beats - 1, SIL.length - 1)] + GAP;
+            run.timers.push(setTimeout(function () { _pump(agent, run); }, gap));
+        });
+    }
+    // 一次性 beat：收尾（done）或「等你補充」（long）；不進填空迴圈、不插隊
+    function beat(agent, key) {
+        if (!CLOSING_BEAT || _muted() || !PHRASES[key]) return;
+        if (_runs[agent]) return;
+        _bubble(agent, key);
+        _playPhrase(agent, key, null);
+    }
+    function begin(agent, opts) {
+        _probe(agent);
+        stop(agent, { recordLatency: false, force: true });   // 新一輪：先確保上一輪／收尾 beat 已收聲
+        if (_muted()) return;
+        var run = {
+            t0: Date.now(), timers: [], stopped: false, idx: 0, beats: 0,
+            firstKey: (opts && opts.hasFile) ? "check" : "ok"
+        };
+        _runs[agent] = run;
+        try { _el(agent, "wait").load(); _el(agent, "almost").load(); } catch (e) {}
+        run.timers.push(setTimeout(function () { _pump(agent, run); }, _firstDelay()));
+    }
+    function stop(agent, opts) {
+        opts = opts || {};
+        var run = _runs[agent];
+        // 冇 run 就不要亂動音源：收尾 beat 正播時，不可被後續的 stop 切斷
+        if (!run && !opts.force) return;
+        if (run) {
+            run.stopped = true;
+            run.timers.forEach(clearTimeout);
+            if (run.resumeTimer) { try { clearTimeout(run.resumeTimer); } catch (e) {} }
+            delete _runs[agent];
+            if (opts.recordLatency !== false) _setLatency(Date.now() - run.t0);
+        }
+        _fadeOut(agent);
+        if (opts.thenPlay) {
+            var k2 = opts.thenPlay;
+            setTimeout(function () { beat(agent, k2); }, 260);
+        }
+        _killBubble(agent);
+    }
+    // ── 暫停 vs 收工（2026-11-27 主人投訴「一分鐘沒第三句」後新增）────────────────
+    // reply 首字到達 → 先收聲（不可蓋住真答案），但【不刪 run】。
+    // 若 2.5s 內仍無新串流內容（＝正在跑工具／長停頓），自動恢復填空，直到 done 才真收工。
+    // 舊版 stop() 一收到 reply 就 delete run，之後 60 秒工具執行完全靜音 → 主人聽到「只有兩句」。
+    var RESUME_AFTER_MS = 2500;
+    function _armResume(agent, run) {
+        if (run.resumeTimer) { try { clearTimeout(run.resumeTimer); } catch (e) {} }
+        run.resumeTimer = setTimeout(function () {
+            if (_runs[agent] !== run || run.stopped || run.beats >= MAX_BEATS) return;
+            if (Date.now() - run.t0 > MAX_RUN_MS) return;
+            var wi = document.getElementById("workingIndicator");
+            var visible = !!(wi && getComputedStyle(wi).display !== "none");
+            var st = (typeof agentStates !== "undefined" && agentStates[agent]) ? agentStates[agent] : null;
+            var busy = visible || !!(st && st.isRunning);
+            if (!busy) return;                 // 已收工就不吵
+            run.paused = false;
+            _pump(agent, run);
+        }, RESUME_AFTER_MS);
+    }
+    function pause(agent) {
+        if (_muted()) return;
+        var run = _runs[agent];
+        if (!run || run.stopped) return;
+        if (!run.paused) {
+            run.paused = true;
+            run.timers.forEach(clearTimeout);
+            run.timers = [];
+            _fadeOut(agent);
+            _killBubble(agent);
+        }
+        _armResume(agent, run);            // 串流中每個字都重置，串流結束才計時
+    }
+    function _syncBtn() {
+        var b = document.getElementById('fillerBtn');
+        if (!b) return;
+        var m = _muted();
+        var ico = b.querySelector('.filler-ico');
+        // 用 .mok-emo 包裹，與全站一致：無圖示模式會一併隱藏，不會忽然彈出
+        if (ico) {
+            ico.textContent = '';
+            var em = document.createElement('span');
+            em.className = 'mok-emo';
+            em.textContent = m ? '🔇' : '🔊';
+            ico.appendChild(em);
+        }
+        // 無圖示模式（body.mok-noemoji）會隱藏 emoji，靠文字交代開關狀態
+        var lab = b.querySelector('.btn-label');
+        if (lab) lab.textContent = m ? '墊場音·關' : '墊場音';
+        b.title = m ? '墊場音：已關（點擊開啟）' : '墊場音：開（點擊關閉）';
+        b.classList.toggle('filler-off', m);
+    }
+    function setMuted(m) {
+        try { localStorage.setItem(MUTE_KEY, m ? '1' : '0'); } catch (e) {}
+        if (m) stop((typeof currentAgent !== 'undefined') ? currentAgent : '', { force: true, recordLatency: false });
+        _syncBtn();
+    }
+    function initBtn() {
+        _syncBtn();
+        // 權限（MOK_IS_ADMIN）是非同步載入，稍後再同步圖示，免得 admin 一開頁見到 🔇
+        setTimeout(_syncBtn, 1200);
+        setTimeout(_syncBtn, 3200);
+        var b = document.getElementById('fillerBtn');
+        if (!b || b.dataset.bound) return;
+        b.dataset.bound = '1';
+        b.addEventListener('click', function () {
+            var next = !_muted();
+            setMuted(next);
+            try { showQuoteToast(next ? '🔇 墊場音已關' : '🔊 墊場音已開'); } catch (e) {}
+        });
+    }
+    try {
+        ['pointerdown', 'keydown', 'touchstart'].forEach(function (ev) {
+            document.addEventListener(ev, function () { _unlock(); }, { once: true, passive: true });
+        });
+        if (document.readyState !== 'loading') setTimeout(initBtn, 0);
+        else document.addEventListener('DOMContentLoaded', initBtn);
+    } catch (e) {}
+    return { begin: begin, stop: stop, pause: pause, beat: beat, setMuted: setMuted, isMuted: _muted, init: initBtn, phrases: PHRASES };
+})();
+
+/* idx|2026-12-13(HK)|主人：「唔要公開連結，直接俾工作區嗰個連結，一撳就在工作區打開該份文件」|
+   做法：主頁支援 ?rep=<agent>/<日期>/<工作>/<檔>.html（亦可直接傳 /report/… 完整路徑），
+   載入後把右側工作區（#toolsContent）指向該報告；仍然走 /report/ 的登入閘，不新增任何公開入口。
+   無 ?rep= 參數＝零改動（不改任何既有函式；只在檔尾新增此 IIFE）。 */
+(function () {
+    var raw = '';
+    try { raw = new URLSearchParams(location.search).get('rep') || ''; } catch (e) { return; }
+    if (!raw) return;
+    var src = raw.charAt(0) === '/' ? raw : '/report/' + raw;
+    var tries = 0;
+    function paint() {
+        if (tries++ > 14) return;
+        var box = document.getElementById('toolsContent');
+        if (!box) return;
+        var cur = box.querySelector('iframe[data-mok-deep]');
+        if (cur && cur.getAttribute('src') === src) return;
+        var p = document.getElementById('toolsPanel');
+        if (p) p.classList.add('mobile-open');
+        box.innerHTML = '';
+        var f = document.createElement('iframe');
+        f.setAttribute('data-mok-deep', '1');
+        f.src = src;
+        f.style.cssText = 'width:100%;height:100%;border:none;border-radius:8px;background:#fff;';
+        box.appendChild(f);
+    }
+    function kick() {
+        paint();
+        [300, 900, 1800, 3000].forEach(function (ms) { setTimeout(paint, ms); });
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', kick); else kick();
+    window.addEventListener('mok:perm', function () { setTimeout(paint, 250); });
+    window.addEventListener('mok:toolperm', function () { setTimeout(paint, 250); });
+})();

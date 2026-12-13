@@ -30,6 +30,16 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+try:
+    import audio_guard as _audio_guard
+except Exception:
+    try:
+        import sys as _sys, os as _os
+        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        import audio_guard as _audio_guard
+    except Exception:
+        _audio_guard = None
+
 # ---------- 依賴檢查 ----------
 try:
     import whisper
@@ -332,6 +342,18 @@ def _download_audio(url, output_dir=None):
     fd, local_path = tempfile.mkstemp(suffix=ext, dir=output_dir)
     os.close(fd)
 
+    if _audio_guard is not None:
+        if _audio_guard.download(url, local_path, timeout=120):
+            return local_path
+        logger.error("[STT] 下載超限或失敗，已中止")
+        for p in (local_path, local_path + ".part"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+        return None
+
     try:
         resp = requests.get(url, timeout=120, stream=True)
         resp.raise_for_status()
@@ -559,6 +581,17 @@ def handle_stt(args, chat_id="web", agent_config=None):
             local_audio = file_path
             if not os.path.exists(local_audio):
                 return json.dumps({"success": False, "error": f"檔案不存在: {local_audio}"}, ensure_ascii=False)
+
+            # 單檔上限：先驗大小才讀檔，避免巨檔拖爆記憶體
+            if _audio_guard is not None:
+                _chk = _audio_guard.check(local_audio, "stt_input")
+                if not _chk.get("ok", True):
+                    return json.dumps({
+                        "success": False,
+                        "error": "音頻檔案超過上限（%sMB > %sMB），已停止轉寫。請先裁剪或壓縮。" % (
+                            _chk.get("size_mb"), _chk.get("limit_mb")),
+                        "error_type": "audio_too_large"
+                    }, ensure_ascii=False)
 
         # 轉換音頻
         wav_path, is_temp = _convert_audio(local_audio)

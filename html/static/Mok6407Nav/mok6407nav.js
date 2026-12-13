@@ -37,9 +37,9 @@
     position: cfg.position || window.position || 'bottom-right',
     contact: cfg.contact || window.contact || 'https://wa.me/85264071181/?text=',
     quickLinks: cfg.quickLinks || window.quickLinks || [
-      { text: "📋 服務項目", query: "你們提供哪些AI顧問服務？" },
-      { text: "💰 詢價", query: "我想了解收費方案" },
-      { text: "📅 預約諮詢", query: "我想預約免費諮詢" },
+      { text: "📋 服務項目", query: "你們提供哪些AI顧問服務？", answer: "MOKAGI 提供的服務：AI 客服／聊天機械人接駁、網站與頁面製作、自動化流程、社交平台代營運、AI 內容生產。想知邊一項適合你，按下面 WhatsApp 講一句，真人回覆。" },
+      { text: "💰 詢價", query: "我想了解收費方案", answer: "收費按實際需求報，唔會先報一個唔關事嘅價。按下面 WhatsApp 講你想要咩（例如：改一個頁面／接一個客服機械人），我們會回你具體方案同價錢。報價同簽約一律由真人處理。" },
+      { text: "📅 預約諮詢", query: "我想預約免費諮詢", answer: "免費諮詢，按下面 WhatsApp 約時間就得。講唔講得成都可以問，不需要先承諾任何事。" },
       { text: "📞 聯絡我們", query: "如何聯絡你們？", answer: "我們的 WhatsApp：852-6407 1181（https://wa.me/85264071181/）。辦公時間：星期一至五 10:00–19:00（公眾假期休息）。歡迎隨時聯絡我們，會盡快回覆您！😊" }
     ],
     contacts: cfg.contacts || window.MOK6407_CONTACTS || [

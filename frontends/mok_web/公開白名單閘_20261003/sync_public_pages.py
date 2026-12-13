@@ -31,9 +31,40 @@ import re
 import sys
 import json
 import sqlite3
+import time
 
 HTML = '/home/ubuntu/.mok/html/index.html'
 WEB_DIR = '/home/ubuntu/.mok/frontends/mok_web'
+BACKUP_DIR = '/home/ubuntu/.mok/backups/_tmp_backups'
+
+
+def norm_entry(e):
+    """單筆條目正規化：解碼、去空白、站內路徑一律補開頭 '/'。
+    後台貼上常漏斜線（如 report/命/…），漏了永遠比對不到 request.path，
+    等於該頁靜默失效。外部網址與 '*' 原樣保留。"""
+    from urllib.parse import unquote as _uq
+    s = _uq(str(e or '')).strip()
+    if not s or s == '*':
+        return s
+    if s.startswith(('http://', 'https://', '//')):
+        return s
+    if not s.startswith('/'):
+        s = '/' + s
+    return s
+
+
+def backup_json(payload, tag):
+    """寫入前備份到 backups/_tmp_backups/。失敗要出聲，不可靜靜跳過。"""
+    try:
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        p = os.path.join(BACKUP_DIR, '%s_%s.json' % (tag, time.strftime('%Y%m%d_%H%M%S')))
+        with open(p, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        print('已備份 →', p)
+        return p
+    except Exception as e:
+        print('⚠ 備份失敗（仍繼續，請留意）:', e)
+        return None
 
 
 def find_db():
@@ -97,7 +128,7 @@ def parse_plan_pages(db):
         return []
     for (pages,) in rows:
         for x in _to_list(pages):
-            x = str(x).strip()
+            x = norm_entry(x)
             if not x or x == '*':   # '*' 是「全部」語意，不適合展開成白名單，略過
                 continue
             out.append(x)
@@ -134,9 +165,76 @@ def parse_channels():
     return out
 
 
+def fix_plans(db, dry=False):
+    """修正 plans.pages 內缺少開頭斜線的站內路徑。
+    只動 pages 欄的字串前綴，不動 requires_login / agents / 價格等其他欄位。"""
+    try:
+        c = sqlite3.connect(db, timeout=5)
+        c.row_factory = sqlite3.Row
+        try:
+            rows = c.execute('SELECT plan, pages FROM plans').fetchall()
+        finally:
+            c.close()
+    except Exception as e:
+        print('讀不到 plans 表:', e)
+        return
+    snapshot = [{'plan': r['plan'], 'pages': r['pages']} for r in rows]
+    changed, new_vals = [], {}
+    for r in rows:
+        plan, lst = r['plan'], _to_list(r['pages'])
+        if not lst:
+            continue
+        fixed, seen = [], set()
+        for x in lst:
+            x2 = norm_entry(x)
+            if x2 != str(x or '').strip():
+                changed.append((plan, str(x), x2))
+            if x2 and x2 not in seen:
+                seen.add(x2)
+                fixed.append(x2)
+        if fixed != [str(x or '').strip() for x in lst]:
+            new_vals[plan] = fixed
+    if not changed:
+        print('plans 無需修正：站內路徑全部已有開頭斜線')
+        return
+    print('將修正 %d 條路徑，涉及方案：%s' % (len(changed), ','.join(sorted(new_vals))))
+    for plan, a, b in changed:
+        print('   [%s] %s  →  %s' % (plan, a, b))
+    if dry:
+        print('[dry-run] 未寫入 DB')
+        return
+    backup_json({'db': db, 'table': 'plans', 'rows': snapshot,
+                 'saved_at': time.strftime('%Y-%m-%d %H:%M:%S')}, 'plans_pages')
+    try:
+        c = sqlite3.connect(db, timeout=10)
+        try:
+            c.execute('PRAGMA journal_mode=WAL')
+            for plan, val in new_vals.items():
+                c.execute('UPDATE plans SET pages=? WHERE plan=?',
+                          (json.dumps(val, ensure_ascii=False), plan))
+            c.commit()
+        finally:
+            c.close()
+    except Exception as e:
+        print('寫入失敗:', e)
+        return
+    print('已寫入 plans（%d 個方案）' % len(new_vals))
+    c = sqlite3.connect(db, timeout=5)
+    try:
+        for plan in sorted(new_vals):
+            row = c.execute('SELECT pages FROM plans WHERE plan=?', (plan,)).fetchone()
+            bad = [x for x in _to_list(row[0] if row else '')
+                   if not str(x).startswith(('/', '*'))]
+            print('   回讀 %-6s：%s' % (plan, '✓ 無缺斜線' if not bad else '✗ 仍有 %d 條' % len(bad)))
+    finally:
+        c.close()
+
+
 def main():
     db = find_db()
     args = sys.argv[1:]
+    if '--fix-plans' in args:
+        return fix_plans(db, dry=('--dry' in args))
     if '--show' in args:
         v = read_setting(db)
         print('DB:', db)
@@ -168,14 +266,30 @@ def main():
     # 正規化（unquote）＋去重保序：
     # 後台／網址複製貼上常帶來 URL 編碼（例：/report/%E6%98%A5/…），先解碼再入庫，
     # 讓白名單與閘門比對（request.path 已解碼）一致。
-    from urllib.parse import unquote as _uq
     seen, _out = set(), []
     for _e in entries:
-        _e = _uq(str(_e or '')).strip()
+        _e = norm_entry(_e)
         if _e and _e not in seen:
             seen.add(_e)
             _out.append(_e)
     entries = _out
+    # ==== 加固 2026-10-25 凜：預設「只加不減」 ====
+    # 舊行為是整份覆蓋：頻道或 plans 少一條，重跑一次就把該頁洗掉
+    # （/anon/、/會議模式/ 既不在 plans 也不在頻道，一跑就消失）。
+    replace_mode = ('--replace' in args) or ('--set' in args)
+    old = [x for x in (norm_entry(v) for v in _to_list(read_setting(db))) if x]
+    if replace_mode:
+        dropped = [x for x in old if x not in entries]
+        print('⚠ 取代模式（--set/--replace）：將移除 %d 條既有條目' % len(dropped))
+        for x in dropped:
+            print('   移除:', x)
+    else:
+        added = [x for x in entries if x not in old]
+        entries = old + added
+        print('模式：只加不減（保留既有 %d 條，新增 %d 條）' % (len(old), len(added)))
+        for x in added:
+            print('   新增:', x)
+
     if '--dry' in args:
         print('[dry-run] 未寫入 DB')
         print('DB:', db)
@@ -183,6 +297,8 @@ def main():
         for e in entries:
             print('   ', e)
         return
+    backup_json({'db': db, 'key': 'public_pages', 'value': _to_list(read_setting(db)),
+                 'saved_at': time.strftime('%Y-%m-%d %H:%M:%S')}, 'public_pages')
     write_setting(db, entries)
     print('DB:', db)
     print('已寫入 public_pages (%d 條) [%s]:' % (len(entries), src))

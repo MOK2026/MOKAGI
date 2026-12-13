@@ -128,11 +128,19 @@ _orig_gsc = getattr(_mokagi, 'get_system_context', None)
 if _orig_gsc is not None and not getattr(_orig_gsc, '_addr_aware', False):
 
     def _addr_aware_get_system_context(agent_name, owner, owner_time=0, context_files=None,
-                                   output_dir=None, output_role=None, **kwargs):
+                                   output_dir=None, output_role=None, current_user=None,
+                                   *args, **kwargs):
+        # 2026-11-27 修A（稚）：補上第 7 位置參數 current_user，並吸收任何多餘位置參數。
+        # 原因：侍女守則注入以 7 個位置參數呼叫本函式 → TypeError: 7 were given。
+        if args:
+            print("[稱呼確認閘] 收到多餘位置參數 %d 個，已忽略：%r" % (len(args), args), flush=True)
         try:
             body = _orig_gsc(agent_name, owner, owner_time, context_files=context_files,
-                            output_dir=output_dir, output_role=output_role, **kwargs)
-        except TypeError:
+                            output_dir=output_dir, output_role=output_role,
+                            current_user=current_user, **kwargs)
+        except TypeError as _e:
+            # 2026-11-27 修C（稚）：原本靜默回退會丟失 soul/context，改為記錄再回退。
+            print("[稱呼確認閘] 呼叫 base 失敗，回退三參數版：%r" % (_e,), flush=True)
             body = _orig_gsc(agent_name, owner, owner_time)
         try:
             if owner:
@@ -147,8 +155,21 @@ if _orig_gsc is not None and not getattr(_orig_gsc, '_addr_aware', False):
                     '生成一頁式網頁、生成語音、生成圖片/影片（限免費 skill 類）。'
                     '不得增減主機內容或修改系統；任何需要管理員權限的操作一律婉拒，'
                     '並提示登入會員或聯絡管理員。')
-        except Exception:
-            pass
+            elif ident and ident.get('tier') == 'member':
+                # 2026-11-30 泠 E8038（A 案）：會員層原本完全冇注入，一撞到 admin-only 工具
+                # 就自己編理由講出口。改為非 admin 全部都有同一套「如實講 + 禁止編造」規則。
+                body = (body or '') + (
+                    '\n\n【會員權限】對方為已登入會員（非管理員）。'
+                    '一般聊天與一般工具有權使用；但管理員專屬工具（browser、skill、instagram、'
+                    'facebook、linkedin、gui_agent、backup、replace_in_file 等）你無權使用，'
+                    '呼叫會被系統拒絕。'
+                    '遇到拒絕時，必須如實講「此功能屬管理員權限，您目前的會員身分無法使用，'
+                    '請聯絡管理員開通」；'
+                    '嚴禁編造其他理由（工具故障、系統維護、網路問題、需要升級、你不會做），'
+                    '亦嚴禁假裝已完成或已代為處理。')
+        except Exception as _e2:
+            # 2026-11-27 修C（稚）：原本 except: pass 會吞掉稱呼/訪客權限注入失敗，改為記錄。
+            print('[稱呼確認閘] 稱呼/訪客權限注入異常: %r' % (_e2,), flush=True)
         return body
 
     _addr_aware_get_system_context._addr_aware = True

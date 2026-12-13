@@ -52,25 +52,52 @@ MEMBER_DB = _find_member_db()
 DEFAULT_PUBLIC = [
     '/',
     '/index.html',
-    '/會議模式',
     '/game/',
     '/report/春/mokagi社交平台2/',
     '/report/病毒引擎/直播房3/',
 ]
 
-ALWAYS_PREFIX = (
+# ── 2026-10-25 凜：改白名單制（預設封鎖）────────────────────────
+# 主人指示：全站預設封鎖，未授權一律 404；L0 地基固定內建，L1 公開需主人核准。
+#
+# 與舊 ALWAYS_PREFIX 的差異（每一項都是修漏，不是重構）：
+#   '/static' → 改為只放行資產副檔名。舊寫法讓 html/static 下 70 個子目錄的
+#               .html 全部直達（實測：那是開一頁、洩一整個資料夾的主因）。
+#   '/admin'  → 移除。改由身分判定（admin/root/owner）放行；非 admin 一律 404。
+#   '/_test'  → 移除。測試頁不該算公開地基。
+#   '/api' 與 '/socket.io' → 保留，但只當不歸本閘管的邊界：
+#               這兩層由 ＡＰＩ權限閘／_ADMIN_ONLY_PREFIXES 逐端點判定；
+#               本閘若用頁面白名單去擋，會把會員正常功能（聊天／上傳）一起打死。
+L0_PREFIX = (
     '/api',
-    '/static',
     '/socket.io',
+    '/tts',
     '/login',
     '/register',
     '/logout',
     '/plans',
     '/member',
     '/favicon',
-    '/admin',
-    '/_test',
+    '/.well-known',
 )
+L0_EXACT = (
+    '/', '/index.html',
+    '/robots.txt', '/sitemap.xml', '/llms.txt', '/llms-full.txt',
+    '/humans.txt', '/feed.xml', '/og.png', '/health',
+    '/favicon.ico', '/apple-touch-icon.png',
+)
+# 靜態資產：只有這些副檔名，可在已授權頁面的同目錄／子目錄下放行。
+# 刻意不含 .html/.htm/.csv/.db/.zip —— 避免資產規則變成內容外洩後門。
+ASSET_EXT = (
+    '.css', '.js', '.mjs', '.map', '.png', '.jpg', '.jpeg', '.gif', '.webp',
+    '.svg', '.ico', '.woff', '.woff2', '.ttf', '.otf', '.eot',
+    '.mp4', '.webm', '.mp3', '.wav', '.ogg', '.json',
+)
+# 共用資產目錄：整段放行「但只限 ASSET_EXT」。
+# 加入 /img/ 的理由（實查 2026-10-25）：該目錄 8 個檔全是 jpg/png、無 .html，
+# 但已授權頁面普遍以絕對路徑 /img/xxx.jpg 取圖；不放行會造成大面積破圖。
+# 每個要列入的目錄都必須先確認不含 .html，否則等於另開一個公開入口。
+ASSET_PREFIX = ('/static/', '/img/')
 
 
 # ===== v2 (2026-10-11 SEO侍女)：未知路徑 -> 404 =====
@@ -133,11 +160,161 @@ def _norm(p):
     return ('/' + p.lstrip('/')) if p else ''
 
 
-def _always(path):
-    for pre in ALWAYS_PREFIX:
-        if path == pre or path.startswith(pre + '/'):
+def _l0_hit(np):
+    '''L0 地基：固定內建、不依賴 DB、後台關不掉。'''
+    if np in L0_EXACT:
+        return True
+    for pre in L0_PREFIX:
+        if np == pre or np.startswith(pre.rstrip('/') + '/'):
+            return True
+    for ap in ASSET_PREFIX:
+        if np.startswith(ap):
+            # 只放行資產副檔名；.html 等一律落到下層白名單判定
+            return os.path.splitext(np)[1].lower() in ASSET_EXT
+    return False
+
+
+def _q1(sql, args=()):
+    '''讀 member.db 單列；任何異常回 None。'''
+    c = None
+    try:
+        c = sqlite3.connect(MEMBER_DB, timeout=3)
+        return c.execute(sql, args).fetchone()
+    except Exception:
+        return None
+    finally:
+        try:
+            if c is not None:
+                c.close()
+        except Exception:
+            pass
+
+
+def _identity():
+    '''回 {user, plan, admin, guest}；查不到一律當非 admin（保守）。'''
+    try:
+        from flask import session as _fs
+        u = _fs.get('member_user')
+    except Exception:
+        u = None
+    if not u:
+        return {'user': None, 'plan': None, 'admin': False, 'guest': True}
+    r = _q1('SELECT plan, is_admin FROM users WHERE username=?', (str(u),))
+    if r is None:
+        return {'user': str(u), 'plan': 'free', 'admin': False, 'guest': False}
+    try:
+        plan = str(r[0] or 'free')
+    except Exception:
+        plan = 'free'
+    try:
+        adm = bool(r[1])
+    except Exception:
+        adm = False
+    if plan in ('admin', 'root', 'owner'):
+        adm = True
+    return {'user': str(u), 'plan': plan, 'admin': adm, 'guest': False}
+
+
+def _pages_for(ident):
+    '''回本次身分可見的頁面清單；None = 不受限（admin/root/owner）。
+
+    L1 公開 = settings.public_pages（主人經頻道清單核准）
+    L2 方案 = plans.pages[該會員方案]
+    兩層相加：L1 對所有人有效，L2 只對已登入會員疊加。
+    '''
+    if ident.get('admin'):
+        return None
+    out = []
+    r = _q1('SELECT value FROM settings WHERE key=?', ('public_pages',))
+    try:
+        v = json.loads((r[0] if r and r[0] else '') or '[]')
+        if isinstance(v, list):
+            out.extend([str(x) for x in v if str(x).strip()])
+    except Exception:
+        pass
+    if not ident.get('guest'):
+        r = _q1('SELECT pages FROM plans WHERE plan=?', (str(ident.get('plan')),))
+        try:
+            v = json.loads((r[0] if r else '') or '[]')
+            if isinstance(v, list):
+                out.extend([str(x) for x in v if str(x).strip()])
+        except Exception:
+            pass
+    return out
+
+
+def _allow(np, pages):
+    '''嚴格白名單：完全相同，或條目以 / 結尾且為前綴。
+
+    刻意不做舊版母目錄等於斜線就全放的兜底 —— 那正是白名單失效的根因：
+      e 為 /index.html 時 parent 為斜線，任何路徑都 startswith，全站放行。
+    也刻意跳過條目斜線本身（根層條目不得外溢成全域）。
+    '''
+    if not isinstance(pages, list):
+        return False
+    if '*' in pages:
+        return True
+    for raw in pages:
+        e = _norm(raw)
+        if not e or e == '/':
+            continue
+        if np == e:
+            return True
+        if e.endswith('/') and (np.startswith(e) or np == e.rstrip('/')):
             return True
     return False
+
+
+def _asset_ok(np, pages):
+    '''已授權頁面的同目錄／子目錄資產放行（只限 ASSET_EXT）。
+
+    根層頁面（如 /index.html）允許其同目錄資產：母目錄是斜線，但因為這裡
+    已用 ASSET_EXT 限死副檔名，不會演變成根層條目讓全站 .html 放行。
+    '''
+    if os.path.splitext(np)[1].lower() not in ASSET_EXT:
+        return False
+    d = np.rsplit('/', 1)[0] + '/'
+    for raw in (pages or []):
+        e = _norm(raw)
+        if not e or e == '/':
+            continue
+        if e.endswith('/'):
+            if np.startswith(e):
+                return True
+        else:
+            if (e.rsplit('/', 1)[0] + '/') == d:
+                return True
+    return False
+
+
+def _deny_audit(ident, np):
+    '''每次拒絕寫一筆：可追溯、可統計、可反查是誰在看什麼。'''
+    try:
+        import datetime as _dt
+        d = _dt.datetime.now()
+        fpath = os.path.expanduser('~/.mok/agent/凜/logs/白名單deny_%s.log' % d.strftime('%Y%m%d'))
+        os.makedirs(os.path.dirname(fpath), exist_ok=True)
+        with open(fpath, 'a', encoding='utf-8') as f:
+            f.write('%s\t%s\t%s\tadmin=%d\tguest=%d\t%s\n' % (
+                d.strftime('%Y-%m-%d %H:%M:%S'), ident.get('user') or '-',
+                ident.get('plan') or '-', 1 if ident.get('admin') else 0,
+                1 if ident.get('guest') else 0, np))
+    except Exception:
+        pass
+
+
+def _deny(np):
+    '''未授權一律 404：不導向登入（避免洩漏此頁存在）、不回 403。'''
+    try:
+        from flask import request as _rq, jsonify as _json
+        acc = (_rq.headers.get('Accept') or '').lower()
+        mode = (_rq.headers.get('Sec-Fetch-Mode') or '').lower()
+        is_nav = ('text/html' in acc) or (mode == 'navigate') or (acc == '')
+    except Exception:
+        return _NOTFOUND_HTML, 404, {'Content-Type': 'text/html; charset=utf-8'}
+    if is_nav:
+        return _NOTFOUND_HTML, 404, {'Content-Type': 'text/html; charset=utf-8'}
+    return _json({'success': False, 'error': 'not found'}), 404
 
 
 _cache = {'t': 0.0, 'v': None}
@@ -235,28 +412,31 @@ def _guard():
         return None
     if request.method not in ('GET', 'HEAD'):
         return None
-    try:
-        if session.get('member_user'):
-            return None
-    except Exception:
-        pass
+    # 2026-10-25 凜：移除登入即放行。
+    # 原本這三行讓任何已登入會員直接通過本閘，於是 plans.pages 白名單
+    # 對會員從頭到尾沒有生效過（實測：free/pro/vip 皆可直達未授權頁）。
+    # 現在改為：一律走下方白名單判定，身分只決定拿哪一份白名單。
     path = request.path or '/'
     np = _norm(path)
-    if _always(np):
+    if _l0_hit(np):
         return None
-    if _is_public(np, _entries()):
+    try:
+        ident = _identity()
+        pages = _pages_for(ident)
+    except Exception as _e:
+        # DB 讀不到 → 讓後續各閘接手（維持現狀）並留痕。
+        # 刻意不用全部 404：DB 短暫鎖住時會把全站打成白畫面，
+        # 代價比回到修復前的舊行為更高。
+        print('[白名單閘] 判定失敗，交由後續閘: %r' % (_e,), flush=True)
         return None
-    acc = (request.headers.get('Accept') or '').lower()
-    mode = (request.headers.get('Sec-Fetch-Mode') or '').lower()
-    is_nav = ('text/html' in acc) or (mode == 'navigate') or (acc == '')
-    if not _exists(np):
-        if is_nav:
-            return _NOTFOUND_HTML, 404, {'Content-Type': 'text/html; charset=utf-8'}
-        return jsonify({'success': False, 'error': 'not found'}), 404
-    if is_nav:
-        from urllib.parse import quote
-        return redirect('/login?next=' + quote(path))
-    return jsonify({'success': False, 'error': 'forbidden: 請先登入'}), 403
+    if pages is None:
+        return None
+    if _allow(np, pages):
+        return None
+    if _asset_ok(np, pages):
+        return None
+    _deny_audit(ident, np)
+    return _deny(np)
 
 
 if app is not None:

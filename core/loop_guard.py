@@ -162,14 +162,29 @@ def is_failure(result):
     return False
 
 
-def build_pause_report(reason, iteration, max_iterations, code):
-    return (
+def build_pause_report(reason, iteration, max_iterations, code, platform=None):
+    """收尾訊息。
+
+    [靜|2026-11-29|額度引導] 主人指出：額度用盡時只叫用戶「回覆繼續」，回繼續一樣卡，
+    訪客亦唔知下一步要登入定充值 → 額度類收尾改成明確引導＋一鍵按鈕。
+    只有 web 平台才輸出 [[行動]]（Telegram 不解析此標記，避免把原始符號顯示給用戶）。
+    非額度類（逾時／熔斷／工具失敗）維持原文，行為零改變。
+    """
+    _head = (
         "⏳ 已自動收尾並保存進度（%s）。\n"
         "· 進度：第 %d/%d 輪\n"
         "· 繼續碼：`%s`\n"
-        "直接回覆「繼續」即可從上次進度接續；或叫我針對卡住的步驟換個做法。"
         % (reason, int(iteration) + 1, int(max_iterations), code)
     )
+    _r = str(reason or "")
+    _is_quota = ("額度" in _r) or ("上限" in _r) or ("quota" in _r.lower())
+    if not _is_quota:
+        return _head + "直接回覆「繼續」即可從上次進度接續；或叫我針對卡住的步驟換個做法。"
+    _tail = ("👉 下一步：登入會員或充值後即可繼續使用。\n"
+             "（進度已保存；登入後如未能自動接續，直接再講一次要做嘅事即可。）")
+    if str(platform or "").strip().lower() == "web":
+        _tail += "\n\n[[行動]]\n1. 🔑 登入／充值 => panel:auth\n[[/行動]]"
+    return _head + _tail
 
 
 # [稚|2026-11-05|L1/L3] 空轉自愈與暫停自動續跑（主人 2026-11-05 批准）

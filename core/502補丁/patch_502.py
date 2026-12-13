@@ -262,7 +262,21 @@ def restore_from_latest_backup(rel, archive_name=None):
 
 
 def register(app):
-    """把 502 補丁掛上 Flask app。"""
+    """把 502 補丁掛上 Flask app。
+
+    2026-11-12 停用（mokagi說明，主人指示）：
+      · 本補丁從未被任何程式載入（/502、/api/502/status 實測 404），屬死代碼。
+      · 停用真因：/api/502/* 全部無身分檢查，其中 /api/502/restore 可寫入 core/ 與
+        frontends/（還原來源＝backups 內任何 tar.gz 或同層 .bak），等同一旦接線就對外
+        開放檔案覆寫；/api/502/flag 亦可被任何人強制把首頁鎖成救援頁。
+      · 救援頁模板原本放在 html/jobs/502/（＝網頁根），違反「報告只留 agent 自己的工作區、
+        對外一律走追蹤短網址」的守則；該檔已移入 ~/.mok/trash/502_1794513596。
+    如要重啟此功能，必須先：① 所有 /api/502/* 加 admin 閘；② 救援頁移出 html/；
+    ③ 還原動作改走 /backup 既有流程而非自寫寫檔。在此之前 register() 直接拒絕。
+    """
+    print("[patch_502] 已停用：未接線且端點無身分檢查，拒絕註冊（見本函式 docstring）")
+    return False
+
     from flask import request, jsonify, render_template
 
     def _render_page():

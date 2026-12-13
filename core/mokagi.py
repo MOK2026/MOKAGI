@@ -366,11 +366,11 @@ def _exp_index_block(content: str) -> str:
         heads = []
     if not heads:
         if len(content or "") > _SOUL_EXP_TAIL_LIMIT:
-            return ("（EXP 索引無法解析，僅顯示尾段；完整檔請用房間讀檔工具取 soul/EXP.md）\n\n"
+            return ("（EXP 索引無法解析，僅顯示尾段；完整檔請用房間讀檔工具取 soul/EXP.md；更舊經驗見 soul/EXP_archive/）\n\n"
                     + content[-_SOUL_EXP_TAIL_LIMIT:])
         return content
     tail = heads[-_SOUL_EXP_INDEX_N:]
-    lines = ["（EXP.md 索引：只列最近 %d 條經驗標題；完整內容請用房間讀檔工具取 soul/EXP.md）" % len(tail)]
+    lines = ["（EXP.md 索引：只列最近 %d 條經驗標題；完整內容用房間讀檔工具取 soul/EXP.md；更舊經驗已歸檔在 soul/EXP_archive/，要查歷史就讀該目錄）" % len(tail)]
     lines += ["- " + h for h in tail]
     return "\n".join(lines)
 
@@ -1188,21 +1188,28 @@ async def _generate_conversation_summary(user_msg: str, assistant_reply: str, ag
 
     try:
         token = agent_config.get("MOK_MODEL_token", "")
-        if not token:
-            logging.warning("[摘要生成] MOK_MODEL_token 為空，無法呼叫 LLM 生成摘要")
-            return None, None
+        _free_text = await _free_llm_text(prompt, timeout=20)
+        if not _free_text:
+            # 免費雲端全失敗 → 不再走本機 CPU；有付費雲端 token 才回退，否則直接略過
+            _url0 = str(agent_config.get("MOK_MODEL_url", "") or "")
+            if not token or "localhost" in _url0 or "127.0.0.1" in _url0:
+                logging.warning("[摘要生成] 免費雲端不可用，且無可用付費雲端 token（拒走本機 CPU）→ 略過摘要")
+                return None, None
 
-        result = await call_llm(
-            prompt=prompt,
-            user_id="system",
-            stream=False,
-            temperature=0.3,
-            agent_config=agent_config,
-            include_soul=False,
-            num_predict=1024,
-            disable_thinking=True,
-        )
-        text = result if isinstance(result, str) else result.get("content", "")
+        if _free_text:
+            text = _free_text
+        else:
+            result = await call_llm(
+                prompt=prompt,
+                user_id="system",
+                stream=False,
+                temperature=0.3,
+                agent_config=agent_config,
+                include_soul=False,
+                num_predict=1024,
+                disable_thinking=True,
+            )
+            text = result if isinstance(result, str) else result.get("content", "")
         lines = [l.strip() for l in text.strip().split('\n') if l.strip()]
         summary = lines[0] if len(lines) >= 1 else None
         keywords = lines[1] if len(lines) >= 2 else None
@@ -1237,19 +1244,25 @@ async def _generate_log_title(user_msg: str, assistant_reply: str, agent_config:
 {agent_name}: {(assistant_reply or "")[:300]}"""
     try:
         token = agent_config.get("MOK_MODEL_token", "")
-        if not token:
-            return None
-        result = await call_llm(
-            prompt=prompt,
-            user_id="system",
-            stream=False,
-            temperature=0.2,
-            agent_config=agent_config,
-            include_soul=False,
-            num_predict=256,
-            disable_thinking=True,
-        )
-        text = result if isinstance(result, str) else (result or {}).get("content", "")
+        # 2026-12-11 稚（主人指示）：標題先走免費雲端，絕不走本機 CPU
+        _free_text = await _free_llm_text(prompt, timeout=15)
+        if _free_text:
+            text = _free_text
+        else:
+            _url0 = str(agent_config.get("MOK_MODEL_url", "") or "")
+            if not token or "localhost" in _url0 or "127.0.0.1" in _url0:
+                return None
+            result = await call_llm(
+                prompt=prompt,
+                user_id="system",
+                stream=False,
+                temperature=0.2,
+                agent_config=agent_config,
+                include_soul=False,
+                num_predict=256,
+                disable_thinking=True,
+            )
+            text = result if isinstance(result, str) else (result or {}).get("content", "")
         lines = [l.strip() for l in (text or "").strip().split("\n") if l.strip()]
         line = lines[0] if lines else ""
         line = re.sub(r"[^\w\u4e00-\u9fff-]", "", line)

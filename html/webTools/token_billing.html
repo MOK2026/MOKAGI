@@ -599,7 +599,7 @@
     (async function() {
         try {
             const p = window.MokAgiPrice ? await MokAgiPrice.ready() : window.MOKAGI_PRICE;
-            const rateText = (p && p.display) ? p.display.per_million : ((p && p.currency) ? p.currency + '$' + p.price_per_million + ' / 百萬 token' : 'HK$68 / 百萬 token');
+            const rateText = (p && p.display) ? p.display.per_million : ((p && p.currency) ? p.currency + '$' + p.price_per_million + ' / 百萬 詞元' : 'HK$68 / 百萬 詞元');
             const fp = document.getElementById('footerPrice');
             if (fp) fp.textContent = 'MOKAGI · ' + rateText + ' · 數據為月結快照，可手動重新載入';
             const hr = document.getElementById('heroRate');
@@ -633,7 +633,7 @@
             1
         );
 
-        // ══ 語音帳（2026-10-26｜token女）：1 點 ≡ 1 token；來源 billing_shadow.jsonl（llm_* 已排除）══
+        // ══ 語音帳（2026-10-26｜token女）：1 詞元 ≡ 1 token（匯率不變）；來源 billing_shadow.jsonl（llm_* 已排除）══
         const audio = data.audio || {};
         const audioCredits = Number(audio.credits) || 0;
         const grandCredits = totalTokens + audioCredits;
@@ -790,8 +790,8 @@
                   </div>
                   <div class="bp-box">
                     <div class="h">計費基準 RATE</div>
-                    <div><b>HK$68.00 / 百萬 token</b></div>
-                    <div>1 點 ≡ 1 token（LLM 與語音同口徑）</div>
+                    <div><b>HK$68.00 / 百萬 詞元</b></div>
+                    <div>1 詞元 ≡ 1 token（舊制 1:1）｜LLM 與語音同口徑</div>
                   </div>
                   <div class="bp-box">
                     <div class="h">帳戶結餘 BALANCE</div>
@@ -802,7 +802,7 @@
 
                 <table class="bp-table">
                   <thead><tr>
-                    <th>計費月份</th><th>LLM tokens</th><th>語音點數</th><th>合計點數</th><th>金額 HKD</th>
+                    <th>計費月份</th><th>LLM 詞元</th><th>語音 詞元</th><th>合計 詞元</th><th>金額 HKD</th>
                   </tr></thead>
                   <tbody>${rowsHtml}</tbody>
                 </table>
@@ -829,7 +829,7 @@
                 </div>
 
                 <div class="bp-terms">
-                  1. 單價 HK$68／百萬 token，所有金額以港幣（HKD）計，四捨五入至 2 位小數。<br>
+                  1. 單價 HK$68／百萬 詞元，所有金額以港幣（HKD）計，四捨五入至 2 位小數。<br>
                   2. 香港特別行政區不徵收增值稅／商品及服務稅，本帳單稅項為 HK$0.00。<br>
                   3. 用量數據取自系統用量帳本之月結快照；快照不會自動更新（可按頁面「重新載入」讀取最新快照）；金額以開單日系統紀錄為準。<br>
                   4. 付款期限為開單日起 14 日內，逾期請聯絡客服。<br>
@@ -861,7 +861,7 @@
             <div class="hero-row">
                 <div class="hero-col big">
                     <div class="hero-tokens">${formatNum(totalTokens)}</div>
-                    <div style="font-size:0.85rem;color:var(--text2);">tokens</div>
+                    <div style="font-size:0.85rem;color:var(--text2);">詞元</div>
                 </div>
                 <div class="divider"></div>
                 <div class="hero-col">
@@ -878,25 +878,25 @@
             <table style="width:100%;margin-top:10px;border-collapse:collapse;font-size:0.92rem;">
                 <tr>
                     <td style="padding:6px 2px 6px 0;color:var(--text2);">🧠 語言模型（token_usage）</td>
-                    <td style="text-align:right;padding:6px 4px;">${formatNum(totalTokens)} tokens</td>
+                    <td style="text-align:right;padding:6px 4px;">${formatNum(totalTokens)} 詞元</td>
                     <td style="text-align:right;padding:6px 0;width:110px;">HK$${totalCost.toFixed(2)}</td>
                     <td style="text-align:right;padding:6px 0;width:58px;color:var(--text3);font-size:0.8rem;">${pctOf(totalTokens)}</td>
                 </tr>
                 <tr>
                     <td style="padding:6px 2px 6px 0;color:var(--text2);">🎤🔊 語音（STT ＋ TTS）</td>
-                    <td style="text-align:right;padding:6px 4px;">${fmtPts(audioCredits)} 點</td>
+                    <td style="text-align:right;padding:6px 4px;">${fmtPts(audioCredits)} 詞元</td>
                     <td style="text-align:right;padding:6px 0;">HK$${(audioCredits * MokAgi_Token_Price_HK).toFixed(2)}</td>
                     <td style="text-align:right;padding:6px 0;color:var(--text3);font-size:0.8rem;">${pctOf(audioCredits)}</td>
                 </tr>
                 <tr style="border-top:1px solid var(--border);">
                     <td style="padding:9px 2px 9px 0;color:var(--accent);font-weight:700;">合計</td>
-                    <td style="text-align:right;padding:9px 4px;color:var(--accent);font-weight:700;">${fmtPts(grandCredits)} 點</td>
+                    <td style="text-align:right;padding:9px 4px;color:var(--accent);font-weight:700;">${fmtPts(grandCredits)} 詞元</td>
                     <td style="text-align:right;padding:9px 0;color:var(--accent);font-weight:700;">HK$${grandCost.toFixed(2)}</td>
                     <td></td>
                 </tr>
             </table>
             <div style="margin-top:8px;font-size:0.75rem;line-height:1.55;color:var(--text3);border-top:1px dashed var(--border);padding-top:7px;">
-                口徑：<b>1 點 ≡ 1 token</b>、HK$68／百萬點。LLM 取自 <code>token_usage</code>；語音取自 <code>billing_shadow.jsonl</code>（其中 <code>llm_*</code> 已排除，<b>不重複計算</b>）。全期累加，非本月。
+                口徑：<b>1 詞元 ≡ 1 token（匯率不變）</b>、HK$68／百萬 詞元。LLM 取自 <code>token_usage</code>；語音取自 <code>billing_shadow.jsonl</code>（其中 <code>llm_*</code> 已排除，<b>不重複計算</b>）。全期累加，非本月。
             </div>
         </div>`;
 
@@ -908,7 +908,7 @@
                 <tr style="color:var(--text3);font-size:0.8rem;">
                     <td style="padding:4px 0;">項目</td>
                     <td style="text-align:right;padding:4px 4px;">用量</td>
-                    <td style="text-align:right;padding:4px 4px;">點數</td>
+                    <td style="text-align:right;padding:4px 4px;">詞元</td>
                     <td style="text-align:right;padding:4px 0;">HK$</td>
                 </tr>
                 <tr>
@@ -1053,7 +1053,7 @@
                     </div>
                     <div class="rmc-row" style="border-top:1px solid var(--border); margin-top:4px; padding-top:8px;">
                         <span class="rmc-label">總計</span>
-                        <span class="rmc-val" style="color:var(--accent);font-size:0.95rem;">${formatNum(row.total_tokens)} tokens</span>
+                        <span class="rmc-val" style="color:var(--accent);font-size:0.95rem;">${formatNum(row.total_tokens)} 詞元</span>
                         <span class="rmc-cost">HK$${cost.toFixed(4)}</span>
                     </div>
                 </div>`;
@@ -1103,10 +1103,10 @@
                 <table style="width:100%;border-collapse:collapse;font-size:0.88rem;">
                     <tr style="color:var(--text3);font-size:0.78rem;border-bottom:1px solid var(--border);">
                         <td style="padding:6px 4px 6px 0;">Agent</td>
-                        <td style="text-align:right;padding:6px 4px;">🧠 LLM tokens</td>
+                        <td style="text-align:right;padding:6px 4px;">🧠 LLM 詞元</td>
                         <td style="text-align:right;padding:6px 4px;">🎤 錄音秒數</td>
                         <td style="text-align:right;padding:6px 4px;">🔊 TTS 字數</td>
-                        <td style="text-align:right;padding:6px 4px;">合計點數</td>
+                        <td style="text-align:right;padding:6px 4px;">合計 詞元</td>
                         <td style="text-align:right;padding:6px 0;">HK$</td>
                     </tr>`;
                 for (const r of rows) {
@@ -1127,7 +1127,7 @@
                         <td style="text-align:right;padding:9px 4px;">${fmtPts(grandCredits)}</td>
                         <td style="text-align:right;padding:9px 0;">${grandCost.toFixed(2)}</td>
                     </tr></table></div>
-                <div style="margin-top:9px;font-size:0.75rem;color:var(--text3);line-height:1.55;">三類資源並列供稽核：LLM 為 token 數、錄音為秒數、TTS 為字數；點數欄為換算後（1 點 ≡ 1 token），三類皆已含在合計。</div></div>`;
+                <div style="margin-top:9px;font-size:0.75rem;color:var(--text3);line-height:1.55;">三類資源並列供稽核：LLM 為詞元數、錄音為秒數、TTS 為字數；詞元欄為換算後（1 詞元 ≡ 1 token（匯率不變）），三類皆已含在合計。</div></div>`;
             } else {
                 html += `<div class="empty-state"><div class="empty-icon">📭</div><p>暫無資源數據</p></div>`;
             }

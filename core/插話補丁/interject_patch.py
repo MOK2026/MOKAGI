@@ -44,7 +44,7 @@ _LOCK = threading.Lock()
 _QUEUE = {}        # {"tenant|agent": [ {"text":..., "ts":..., "id":..., "user_id":...} ]}
 _CONSUMED = {}     # {"tenant|agent": int} 累計已注入則數（統計）
 _MAX_QUEUE = 20
-_TTL_SEC = 600
+_TTL_SEC = 1800  # [稚|2026-11-17] 原 600s：插話若因本輪卡死未被消費，10 分鐘就人間蒸發；放寬至 30 分鐘，讓下一輪仍可注入
 _MAX_INJECT_PER_CALL = 5
 
 
@@ -67,6 +67,19 @@ def _prune_locked(agent):
         _QUEUE.pop(agent, None)
         return
     keep = [it for it in q if isinstance(it, dict) and (now - it.get("ts", now)) <= _TTL_SEC]
+    # [稚|2026-11-17] 過期丟棄必須留痕：原本靜默刪除，主人以為插話已送到，實際人間蒸發。
+    _dropped = len(q) - len(keep)
+    if _dropped > 0:
+        try:
+            _sample = ""
+            for _it in q:
+                if not isinstance(_it, dict) or (_it not in keep):
+                    _sample = str(_it.get("text", ""))[:40] if isinstance(_it, dict) else ""
+                    break
+            print("[interject_patch] ⚠️ 插話過期被丟棄 %d 條（TTL %ds 內無人消費）key=%s text=%s"
+                  % (_dropped, _TTL_SEC, agent, _sample))
+        except Exception:
+            pass
     if keep:
         _QUEUE[agent] = keep
     else:

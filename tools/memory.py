@@ -220,7 +220,7 @@ def _get_safe_agent_name(agent_name: str) -> str:
     return f"agent_{hash_hex}"
 
 def _get_knowledge_dir(agent_name: str, mokagi_home: str) -> str:
-    return os.path.expanduser(f"~/.{mokagi_home}/{agent_name}")
+    return os.path.join(os.path.expanduser(f"~/.{mokagi_home}/agent"), agent_name)
 
 # 明確指定數據存儲路徑
 MOKAGI_HOME = os.environ.get("MOKAGI_HOME", "mok")
@@ -1679,7 +1679,7 @@ async def handle_memory(args, chat_id: str = None, agent_config: Optional[Dict] 
         help_text = f'''
 
 📚 知識庫使用說明：
-    (在 {mokagi_home} 目錄下建立 {agent_name} 資料夾，並放入 .md 檔案。)
+    (在 {mokagi_home} agent目錄下建立 {agent_name} 資料夾，並放入 .md 檔案。)
 
     更新知識庫<pre>/memory rebuild_kb</pre>
 

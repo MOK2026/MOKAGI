@@ -483,7 +483,7 @@ def parse_job_md(filepath: Path) -> Dict[str, str]:
 def render_job_md(data: Dict[str, str], title: str) -> str:
     """將 dict 渲染為 job.md 格式，metadata（_ 開頭欄位）以隱藏註解保存"""
     lines = [f"# {title}", ""]
-    sections = ["狀態", "進度", "負責人", "產出位置", "主人原話", "上次執行摘要", "下一次目標", "主人補充", "交接紀錄"]
+    sections = ["狀態", "進度", "負責人", "產出位置", "主人原話", "上次執行摘要", "下一次目標", "主人補充", "交接紀錄", "拒收原因", "驗收結果"]
     for sec in sections:
         if sec in data and data[sec]:
             lines.append(f"## {sec}")
@@ -587,16 +587,65 @@ def add_user_supplement(agent_name: str, job_name: str, supplement: str) -> bool
         f.write(render_job_md(data, data.get('_title', job_name)))
     return True
 
-def update_status(agent_name: str, job_name: str, status: str):
-    """直接更新狀態（done / blocked / in_progress / awaiting_confirm）"""
+def _accept_gate(job_dir):
+    """程式層驗收閘：回 (ok, msg)。任何異常 = fail-closed（唔准 done）。"""
+    try:
+        import importlib
+        import sys as _sys
+        mod = _sys.modules.get("accept_gate")
+        if mod is None:
+            _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            mod = importlib.import_module("accept_gate")
+        return mod.verify_dir(job_dir)
+    except Exception as e:
+        return False, "驗收閘載入失敗（fail-closed）：%s: %s" % (type(e).__name__, e)
+
+
+def update_status_ex(agent_name: str, job_name: str, status: str):
+    """回 (ok, msg)。status=done 必須先過程式層驗收，唔合格退回 rework。"""
     md_path = get_job_md_path(agent_name, job_name)
     if not md_path.exists():
-        return False
+        return False, "❌ 找不到任務 `%s`" % job_name
     data = parse_job_md(md_path)
+    gate_msg = ""
+    if status == "done":
+        ok, gate_msg = _accept_gate(os.path.dirname(str(md_path)))
+        if not ok:
+            data["狀態"] = "rework"
+            data["拒收原因"] = gate_msg
+            try:
+                with open(os.path.join(os.path.dirname(str(md_path)), "拒收原因.txt"), "w", encoding="utf-8") as _fx:
+                    _fx.write(gate_msg)
+            except Exception:
+                pass
+            with open(md_path, 'w', encoding='utf-8') as f:
+                f.write(render_job_md(data, data.get('_title', job_name)))
+            try:
+                logger.warning("[accept_gate] %s/%s 驗收不通過 -> rework" % (agent_name, job_name))
+            except Exception:
+                pass
+            return False, "⛔ 驗收不通過，已退回 rework（唔准當完成）" + chr(10) + gate_msg
     data["狀態"] = status
+    if status == "done" and gate_msg:
+        data["驗收結果"] = gate_msg
+        # 驗收已過：清走舊拒收原因（欄位＋舊 .txt 移入回收站，避免 done 任務仍顯示拒收）
+        data.pop("拒收原因", None)
+        try:
+            _old_rej = os.path.join(os.path.dirname(str(md_path)), "拒收原因.txt")
+            if os.path.exists(_old_rej):
+                import subprocess as _sp
+                _sp.run(["bash", os.path.expanduser("~/.mok/tools/trash.sh"), _old_rej],
+                        capture_output=True, timeout=30)
+        except Exception:
+            pass
     with open(md_path, 'w', encoding='utf-8') as f:
         f.write(render_job_md(data, data.get('_title', job_name)))
-    return True
+    return True, "✅ 已更新 `%s` 的狀態為 %s%s" % (job_name, status, (chr(10) + gate_msg) if gate_msg else "")
+
+
+def update_status(agent_name: str, job_name: str, status: str):
+    """直接更新狀態（done / blocked / in_progress / awaiting_confirm）"""
+    return update_status_ex(agent_name, job_name, status)[0]
 
 def log_detailed(agent_name: str, job_name: str, entry: dict):
     """記錄完整對話到 detailed.log（LLM 不讀）"""
@@ -905,6 +954,13 @@ async def handle_job(args, chat_id: str = None, agent_config: dict = None):
         success = create_job(agent_name, job_name, content)
         if not success:
             return "❌ 建立任務失敗，可能名稱已存在。"
+        try:
+            import importlib as _il
+            import sys as _sys2
+            _sys2.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            _il.import_module("accept_gate").init_spec(str(get_job_path(agent_name, job_name)))
+        except Exception as _e3:
+            logger.warning("accept_gate init 失敗：%s" % _e3)
         return (
             f"✅ 任務已建立！\n"
             f"名稱：`{job_name}`\n"
@@ -955,8 +1011,8 @@ async def handle_job(args, chat_id: str = None, agent_config: dict = None):
 
         # ── 數字快捷 0~3 ──
         if rest in SHORTCUTS:
-            update_status(agent_name, job_name, SHORTCUTS[rest])
-            return f"✅ 已更新 `{job_name}` 的狀態為 {SHORTCUTS[rest]}"
+            _ok, _msg = update_status_ex(agent_name, job_name, SHORTCUTS[rest])
+            return _msg
 
         # ── 4 <進度%> ──
         if rest.startswith("4"):

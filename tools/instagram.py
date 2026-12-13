@@ -1,5 +1,7 @@
 # ------------------------------------------------------------------------------------ #
-# 工具名稱: instagram (Instagram 自動發帖)
+# 工具名稱: instagram (Instagram 自動發帖 · 舊版私有 API)
+# ⚠️ 已降級為備用：一般會員發帖／發 Reels 請用 ig_api（官方 API，免密碼、免瀏覽器、免權杖）。
+#    本工具需要 IG 帳號密碼，只限「官方 API 無法處理」的特殊情況使用。
 # 用途: 使用 instagrapi 私有 API，實現登入、發帖、排程等功能。
 #
 # 主要函數:
@@ -521,7 +523,7 @@ PLUGIN_INFO = {
     "command": "/instagram",
     "icon": "📸",
     "handler": "handle_instagram",
-    "description": "Instagram 自動發帖：登入、上傳圖片/影片、撰寫 caption、排程發布。使用 instagrapi 私有 API。",
+    "description": "【備用·需帳密】Instagram 發帖（instagrapi 私有 API）。一般發帖／Reels 請改用 ig_api（官方 API，免密碼）；只有在官方 API 做不到的特殊情況才用本工具。不要向會員索取 IG 密碼前先用 ig_api。",
     "intent_keywords": [
         ("/ig", "/instagram"),
         ("/instagram", "/instagram"),

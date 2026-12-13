@@ -8,7 +8,7 @@
   實測所有對話入口最終都匯流到 mokagi.process_message(user_id=...)
     · 主網頁 index.html      → POST /api/chat(SSE) → _start_sse_chat_session → _sse_bg_worker
     · /api/chat/stream/<id>  → 同一條 SSE 佇列
-    · 會議模式 / game        → Socket.IO 'chat_message' → handle_chat_message → _bg_worker
+    · 會議模式v2 / game        → Socket.IO 'chat_message' → handle_chat_message → _bg_worker
     · 直播房3 / 老人陪伴房   → 其實也是 POST /api/chat（bridge 打 127.0.0.1:5000/api/chat）
   而 process_message 是在「背景執行緒」被呼叫的 —— 那裡沒有 Flask request context，
   所以靠 request.path 判斷 is_web 的舊寫法永遠 False（扣款從未發生）。
@@ -35,8 +35,20 @@ import mokagi as _mokagi
 
 _HOME = os.path.expanduser("~/.mok")
 TOKEN_DB = os.path.join(_HOME, ".memory", "chat_history.db")
-_UNLIMITED = ("admin", "root")
-_SKIP_USERS = ("system", "admin", "root")
+# ★ 2026-10-25 主人核定（寫死，不得再改、不得再問）：
+#   admin 與所有會員「同價、同一條扣費線」；唯一差別＝admin 餘額可為負數而不停機。
+#   → admin 不再列入略過／無限名單，全體有會員紀錄的帳號一律走本層結算（含語音 STT／TTS）。
+#   system 為內部呼叫身分（users 表無紀錄，本來就會回 None），保留略過以維持語義清晰。
+_UNLIMITED = ()
+_SKIP_USERS = ("system",)
+
+# 2026-10-25 token女：全域旗標。供其他補丁判斷「統一結算已在線」，避免一輪被扣兩次。
+# 用 builtins 而非包裹順序判斷：載入次序改變也不會失效。
+try:
+    import builtins as _bi
+    _bi._MOK_UNIFIED_SETTLE = True
+except Exception:
+    pass
 
 
 def _find_member_db():
@@ -99,10 +111,41 @@ def _sum_since(user_id, ts):
         return 0
 
 
+def _audio_credits():
+    """本回合語音（STT／TTS）credits，取整回傳。
+
+    2026-10-25 token女：1 點 ≡ 1 token（價目表 llm_token 單價 1.0），所以語音 credits
+    可以直接加進同一筆 _deduct，不必另開扣款線 → 結構上不可能雙扣。
+    只累加「非 token」資源；billable=false 或單價為 null 時 billing.quote 回 0，這裡恆為 0。
+    必須在 billing_ctx 結束前呼叫（turn 桶綁在 ctx 的 turn_id 上）。
+    """
+    try:
+        import billing as _b
+        if _b.mode() == "off":
+            return 0
+        tot = 0.0
+        for ev in _b.collect():
+            if ev.get("resource") in ("llm_token", "llm_token_cached"):
+                continue
+            tot += float(ev.get("credits") or 0.0)
+        return int(round(tot))
+    except Exception:
+        return 0
+
+
 def _mem_mod():
     for name, m in list(sys.modules.items()):
         if name.startswith("mokweb_patch_") and hasattr(m, "_check_balance") and hasattr(m, "_deduct_tokens"):
             return m
+    # 2026-10-25 token女：補丁載入器用 importlib.exec_module，唔會註冊入 sys.modules，
+    # 所以上面永遠搵唔到 → 改由會員系統補丁用 builtins 自我登記，這裡取回。
+    try:
+        import builtins
+        reg = getattr(builtins, "_MOK_MEMBER_PATCH_FUNCS", None)
+        if reg is not None and hasattr(reg, "_deduct_tokens"):
+            return reg
+    except Exception:
+        pass
     return None
 
 
@@ -111,11 +154,24 @@ print("[統一結算] 會員系統模組 =", getattr(_MEM, "__name__", None))
 
 
 def _check_balance(username):
+    global _MEM
+    if _MEM is None:
+        _MEM = _mem_mod()          # 2026-10-25 token女：同上，執行時解析
     if _MEM is not None:
         return _MEM._check_balance(username)
     rec = _member(username)
     if not rec:
         return False, "用戶不存在"
+    # ★ 2026-10-25 主人核定（寫死，不再逐次詢問）：admin 與會員同價同線，
+    #   唯一豁免＝可負餘額不停機；判定唯一來源＝core/billing.unlimited_debt()。
+    try:
+        import billing as _bp
+        _unl = bool(_bp.unlimited_debt(rec))
+    except Exception:
+        _unl = (str(rec.get("plan") or "").lower() in ("admin", "root")
+                or int(rec.get("is_admin") or 0))
+    if _unl:
+        return True, ""
     if int(rec.get("balance_tokens") or 0) <= 0:
         return False, "餘額不足（剩 %s tokens）。請充值或升級方案。" % rec.get("balance_tokens")
     return True, ""
@@ -148,6 +204,12 @@ def _sync_plan(username):
 def _deduct(username, tokens):
     if tokens <= 0:
         return
+    # 2026-10-25 token女：_MEM 原本在 import 時解析一次。若會員系統補丁當時尚未進 sys.modules，
+    # 就永久是 None → 之後每筆都走退化 SQL：錢扣走了、usage 卻沒有流水（a02 16,749,931 token 全無痕）。
+    # 改為執行時解析並回寫快取，兩條路徑從此同帳。
+    global _MEM
+    if _MEM is None:
+        _MEM = _mem_mod()
     if _MEM is not None:
         _MEM._deduct_tokens(username, tokens)
         _sync_plan(username)          # ★ 2026-10-07 凜：扣款後餘額 <= 0 → 降回 pro
@@ -198,15 +260,33 @@ def _wrap(mod):
                     return msg
                 raise PermissionError(msg)
         t0 = time.time()
+        _bctx = None
         try:
+            # 2026-10-25 token女：包一層計費身分。asyncio.to_thread 會複製 context，
+            # 所以 stt／tts 在工具執行緒裡 record() 也拿得到 user_id，不會記成無主帳。
+            try:
+                import billing as _billing
+                _bctx = _billing.billing_ctx(user_id=user_id, agent_name=agent_name)
+                _bctx.__enter__()
+            except Exception:
+                _bctx = None
             return await orig(user_id, text, stream_callback=stream_callback,
                               agent_name=agent_name, agent_config=agent_config, **kw)
         finally:
+            audio = _audio_credits()        # 必須在 ctx 結束前取
+            if _bctx is not None:
+                try:
+                    _bctx.__exit__(None, None, None)
+                except Exception:
+                    pass
             if who:
-                used = _sum_since(user_id, t0)
+                used = _sum_since(user_id, t0) + audio
                 if used > 0:
                     _deduct(who, used)
-                    print("[統一結算] %s 本回合 -%d tokens" % (who, used))
+                    if audio:
+                        print("[統一結算] %s 本回合 -%d tokens（含語音 %d 點）" % (who, used, audio))
+                    else:
+                        print("[統一結算] %s 本回合 -%d tokens" % (who, used))
 
     _settled_process_message._mok_unified_settle = True
     setattr(mod, "process_message", _settled_process_message)

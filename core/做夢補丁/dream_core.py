@@ -435,8 +435,24 @@ def _share_lessons(agent_name, sections, agent_config):
         return []
     try:
         from orchestrator import lesson_add
-    except Exception as e:
-        return [{"error": "無法載入 orchestrator：%s" % e}]
+        if not callable(lesson_add):
+            raise ImportError("lesson_add 不可呼叫")
+    except Exception:
+        # 2026-10-22 稚修：tools/ 與 core/ 同名 orchestrator.py，且 tool_handler 把
+        # tools/ 插進 sys.path[0]，sys.modules 可能被工具版佔住，導致
+        # from orchestrator import lesson_add 失敗 → 經驗池靜默寫不進去。
+        # 改用專屬模組名、從檔案路徑明確載入 core 版。
+        try:
+            import importlib.util as _ilu
+            _mod = sys.modules.get("_mok_core_orchestrator")
+            if _mod is None:
+                _spec = _ilu.spec_from_file_location("_mok_core_orchestrator", os.path.join(CORE_DIR, "orchestrator.py"))
+                _mod = _ilu.module_from_spec(_spec)
+                sys.modules["_mok_core_orchestrator"] = _mod
+                _spec.loader.exec_module(_mod)
+            lesson_add = _mod.lesson_add
+        except Exception as e:
+            return [{"error": "無法載入 orchestrator：%s" % e}]
     added = []
     for s in sections:
         for cat, lesson in _extract_universal(s):

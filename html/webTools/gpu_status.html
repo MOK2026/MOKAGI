@@ -16,7 +16,7 @@
         background:var(--bg); color:var(--text); padding:16px; min-height:100vh;
     }
     .main { max-width:1100px; margin:0 auto; }
-    .header { margin-bottom:18px; }
+    .header { margin-bottom:18px; position:relative; } .bal-chip{position:absolute;top:-4px;right:0;text-align:right} .bal-chip .lab{font-size:12px;color:var(--text3);letter-spacing:.5px} .bal-chip .amt{font-size:32px;font-weight:700;color:var(--ok);line-height:1.05;font-variant-numeric:tabular-nums} .bal-chip .sub2{font-size:11.5px;color:var(--text2);margin-top:4px} .bal-chip.low .amt{color:var(--gold)} .bal-chip.critical .amt{color:var(--danger)} @media(max-width:640px){.bal-chip{position:static;text-align:left;margin-top:12px;padding:10px 14px;background:var(--card);border:1px solid var(--border);border-radius:var(--radius)}.bal-chip .amt{font-size:28px}}
     .header h1 { font-size:24px; color:#fff; display:flex; align-items:center; gap:8px; }
     .header .icon { font-size:26px; }
     .header .sub { color:var(--text3); font-size:13px; margin-top:6px; line-height:1.6; }
@@ -60,6 +60,22 @@
     .badge.running { color:var(--ok); border-color:var(--ok); background:rgba(111,207,151,.1); }
     .badge.stopped { color:var(--text3); border-color:var(--border); background:rgba(112,112,136,.1); }
     .badge.unknown { color:var(--gold); border-color:var(--gold); background:rgba(240,192,96,.1); }
+    .live-wrap { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; margin-bottom:14px; }
+    .live-card { background:var(--card); border:1px solid var(--border); border-left:5px solid var(--text3); border-radius:var(--radius); padding:14px 16px; box-shadow:var(--shadow); }
+    .live-card.idle { border-left-color:var(--ok); }
+    .live-card.busy { border-left-color:var(--gold); }
+    .live-card.off  { border-left-color:var(--border); }
+    .live-card.warn { border-left-color:var(--accent2); }
+    .live-top { display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+    .live-title { color:#fff; font-size:15px; font-weight:600; }
+    .live-id { color:var(--text3); font-size:12px; font-family:ui-monospace,Consolas,monospace; }
+    .live-text { font-size:16px; color:#fff; margin:6px 0 10px; }
+    .live-cap { font-size:12.5px; color:var(--accent); background:rgba(78,201,176,.08); border:1px solid rgba(78,201,176,.25); border-radius:8px; padding:6px 10px; margin-top:8px; }
+    .live-cap.warn { color:var(--gold); background:rgba(240,192,96,.08); border-color:rgba(240,192,96,.3); }
+    .bar { height:8px; background:var(--card2); border-radius:6px; overflow:hidden; margin:4px 0 2px; }
+    .bar > i { display:block; height:100%; background:linear-gradient(90deg,var(--accent),var(--gold)); border-radius:6px; }
+    .kv { display:flex; justify-content:space-between; font-size:12px; color:var(--text2); margin-top:6px; gap:10px; }
+    .kv b { color:var(--text); font-variant-numeric:tabular-nums; }
     table { width:100%; border-collapse:collapse; font-size:13px; }
     th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }
     th { color:var(--text3); font-weight:500; font-size:12px; }
@@ -82,7 +98,7 @@
         <div class="sub">
             vast.ai 租機 · <b>每位侍女一個獨立 SQLite 資料庫</b> · 記錄每次開機 / 預計關機 / 實際關機 / 費用明細
         </div>
-        <div class="topbar">
+        <div class="bal-chip" id="balanceChip" style="display:none"><div class="lab">🪙 vast 可用餘額</div><div class="amt" id="balanceAmt">—</div><div class="sub2" id="balanceSub"></div></div> <div class="topbar">
             <button class="btn" id="refreshBtn">🔄 重新整理（同步 vast.ai）</button>
             <button class="btn" id="autoBtn">⏱ 自動更新：開</button>
         </div>
@@ -138,6 +154,7 @@
         return '<span class="badge unknown">? 未知</span>';
     }
 
+    function renderBalanceChip(v){var chip=document.getElementById("balanceChip"),amt=document.getElementById("balanceAmt"),sub=document.getElementById("balanceSub");if(!chip)return;Array.prototype.forEach.call(document.querySelectorAll("#summaryCards .card"),function(c){var k=c.querySelector(".k");if(k&&k.textContent.indexOf("🪙")>=0)c.remove();});if(!v||v.balance===undefined||v.balance===null){chip.style.display="none";return;}var avail=(v.available!==undefined&&v.available!==null)?v.available:((v.balance||0)+(v.credit||0));chip.style.display="";chip.className="bal-chip"+(avail<5?" critical":(avail<20?" low":""));amt.textContent=usd(avail);sub.textContent="balance "+usd(v.balance||0)+" + credit "+usd(v.credit||0)+(v.source?" · 來源 "+v.source:"");}
     function renderSummary(s) {
         var t = s.totals || {};
         var v = s.vast_account || {};
@@ -147,12 +164,74 @@
         html += '<div class="card"><div class="k">⏱ 累計租用時數</div><div class="v">' + (Math.round((t.hours || 0) * 100) / 100).toFixed(2) + '<span class="u">h</span></div></div>';
         html += '<div class="card hl"><div class="k">💰 累計成本（真實）</div><div class="v">' + usd(t.cost_usd || 0) + '</div></div>';
         if (v && (v.balance !== undefined && v.balance !== null)) {
-            html += '<div class="card"><div class="k">🪙 vast 帳戶餘額</div><div class="v small">' + usd(v.balance || 0) + ' <span class="u">+ credit ' + usd(v.credit || 0) + '</span></div></div>';
+            var avail = (v.available !== undefined && v.available !== null) ? v.available : ((v.balance || 0) + (v.credit || 0));
+            html += '<div class="card"><div class="k">🪙 vast 實際可用餘額</div><div class="v small">' + usd(avail) + ' <span class="u">（balance ' + usd(v.balance || 0) + ' + credit ' + usd(v.credit || 0) + (v.source ? ' · 來源 ' + esc(v.source) : '') + '）</span></div></div>';
         }
         if (v && v.total_spend !== undefined && v.total_spend !== null) {
-            html += '<div class="card"><div class="k">📉 vast 累計消費</div><div class="v small">' + usd(Math.abs(v.total_spend || 0)) + '</div></div>';
+            html += '<div class="card"><div class="k">📉 vast 累計消費（API 原值）</div><div class="v small">' + ((v.total_spend || 0) < 0 ? '−' : '') + usd(Math.abs(v.total_spend || 0)) + ' <span class="u">' + ((v.total_spend || 0) < 0 ? '負值＝抵扣／回贈多於支出，唔等於實際支出' : '') + '</span></div></div>';
         }
-        document.getElementById('summaryCards').innerHTML = html;
+        document.getElementById('summaryCards').innerHTML = html; renderBalanceChip(v);
+    }
+
+    function liveBadge(x) {
+        if (x && x.live && x.live.verdict) {
+            var v = x.live.verdict;
+            var cls = v.tone === 'idle' ? 'running' : (v.tone === 'off' ? 'stopped' : 'unknown');
+            return '<span class="badge ' + cls + '">' + esc(v.short || '') + '</span>' +
+                   ' <span class="muted" style="font-size:12px">' + esc(v.text || '') + '</span>';
+        }
+        return badge(x.status);
+    }
+
+    function renderLive(s) {
+        var live = s.live || {};
+        var ids = Object.keys(live).filter(function (k) { return k.charAt(0) !== '_'; });
+        if (!ids.length) return '';
+        var owner = {};
+        (s.maids || []).forEach(function (m) {
+            (m.sessions || []).forEach(function (x) {
+                if (x.status === 'running') owner[String(x.instance_id)] = m.maid;
+            });
+        });
+        var h = '<div class="note" style="border-color:rgba(78,201,176,.35);color:var(--accent);background:rgba(78,201,176,.06)">' +
+                '⚡ GPU 即時狀態：負載來自 vast.ai API、任務數來自 ComfyUI 隊列，每 60 秒自動更新</div><div class="live-wrap">';
+        ids.forEach(function (id) {
+            var L = live[id] || {};
+            var V = L.verdict || {};
+            var tone = V.tone || 'warn';
+            var u = (L.gpu_util === null || L.gpu_util === undefined) ? null : Number(L.gpu_util);
+            var vram = (L.vram_pct === null || L.vram_pct === undefined) ? null : Number(L.vram_pct);
+            var cpu = (L.cpu_util === null || L.cpu_util === undefined) ? null : Number(L.cpu_util) * 100;
+            h += '<div class="live-card ' + tone + '">';
+            h += '<div class="live-top"><div class="live-title">' + esc(owner[id] || '—') + ' · ' + esc(L.gpu_name || 'GPU') +
+                 '</div><div class="live-id">#' + esc(id) + '</div></div>';
+            h += '<div class="live-text">' + esc(V.text || '狀態未明') + '</div>';
+            if (u !== null) {
+                h += '<div class="kv"><span>GPU 負載</span><b>' + u.toFixed(1) + '%</b></div>' +
+                     '<div class="bar"><i style="width:' + Math.min(100, u) + '%"></i></div>';
+            }
+            var cm = L.comfy;
+            if (cm && cm.ok) {
+                h += '<div class="kv"><span>ComfyUI 隊列</span><b>執行中 ' + (cm.running || 0) + ' · 排隊 ' + (cm.pending || 0) + '</b></div>';
+            } else if (L.state && L.state !== 'offline') {
+                h += '<div class="kv"><span>ComfyUI</span><b class="muted">未連上，以 vast 負載判斷</b></div>';
+            }
+            if (vram !== null) {
+                h += '<div class="kv"><span>VRAM</span><b>' + Number(L.vram_used_gb || 0).toFixed(1) + ' / ' +
+                     Number(L.vram_total_gb || 0).toFixed(0) + ' GB（' + vram.toFixed(0) + '%）</b></div>' +
+                     '<div class="bar"><i style="width:' + Math.min(100, vram) + '%"></i></div>';
+            }
+            if (cpu !== null) {
+                h += '<div class="kv"><span>CPU</span><b>' + cpu.toFixed(1) + '%</b></div>';
+            }
+            if (L.uptime_mins) {
+                var hm = Math.round(L.uptime_mins);
+                h += '<div class="kv"><span>已開機</span><b>' + Math.floor(hm / 60) + ' 小時 ' + (hm % 60) + ' 分</b></div>';
+            }
+            h += '<div class="live-cap ' + (tone === 'busy' ? 'warn' : '') + '">' + esc(V.capacity || '') + '</div>';
+            h += '</div>';
+        });
+        return h + '</div>';
     }
 
     function renderOverview(s) {
@@ -162,7 +241,7 @@
                 '<div class="empty">尚無 GPU 侍女。偵測方式：agent/&lt;侍女&gt;/jobs/vastai/ 目錄。</div>';
             return;
         }
-        var html = '';
+        var html = renderLive(s);
         maids.forEach(function (m) {
             html += '<div class="maid"><div class="maid-head">';
             html += '<div class="maid-name">👧 ' + esc(m.maid) + ' ' + (m.running ? badge('running') : badge('stopped')) + '</div>';
@@ -190,7 +269,7 @@
                 html += '<td class="num">' + usd(x.price_per_hour, 4) + '</td>';
                 html += '<td class="num">' + hrs(x.hours) + '</td>';
                 html += '<td class="num cost">' + usd(x.cost_usd, 4) + '</td>';
-                html += '<td>' + badge(x.status) + '</td>';
+                html += '<td>' + liveBadge(x) + '</td>';
                 html += '</tr>';
             });
             html += '</tbody></table></div></div>';
@@ -223,7 +302,7 @@
             html += '<td class="num">' + usd(x.price_per_hour, 4) + '</td>';
             html += '<td class="num">' + hrs(x.hours) + '</td>';
             html += '<td class="num cost">' + usd(x.cost_usd, 4) + '</td>';
-            html += '<td>' + badge(x.status) + '</td>';
+            html += '<td>' + liveBadge(x) + '</td>';
             html += '<td class="muted">' + esc(x.note || '') + '</td>';
             html += '</tr>';
         });
@@ -271,13 +350,19 @@
 
     function load(syncFirst) {
         var url = '/api/gpu/status' + (syncFirst === false ? '?sync=0' : '');
+        var usedSnap = false;
         return fetchJson(url)
             .catch(function () {
+                usedSnap = true;
                 return fetchJson('/webTools/gpu_status_snapshot.json?t=' + Date.now());
             })
             .then(function (d) {
                 if (!d.ok) throw new Error(d.error || 'unknown');
                 apply(d);
+                if (usedSnap) {
+                    document.getElementById('footerInfo').textContent =
+                        '⚠ 實時 API 不可用，以下為快照數據（' + ts(d.updated_at).replace(/<[^>]+>/g, '') + '）';
+                }
             })
             .catch(function (e) {
                 document.getElementById('footerInfo').textContent = '載入失敗：' + e.message;

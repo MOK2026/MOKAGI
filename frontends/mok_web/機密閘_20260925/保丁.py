@@ -69,7 +69,9 @@ ADMIN_ONLY = (
 #   （1 小時自動清理，mok_web.py 內另有單檔大小上限），不讀取任何機密資源。
 #   費用仍由既有機制結算：訪客 → guest_usage 額度；會員 → 統一結算扣 balance_tokens。
 #   ⚠ 必須精確匹配：不能沿用 ADMIN_ONLY 的前綴規則，否則 /api/upload 會誤攔 /api/upload_audio。
-PUBLIC_UPLOAD = ('/api/upload_audio', '/api/upload_image', '/api/upload_text')
+# 2026-11-16 02:46(HK) indexPage：/api/upload_file（任意文件落盤）同樣是「暫存上傳」，
+# 必須進本白名單，否則被 ADMIN_ONLY 的 '/api/upload' + '_' 前綴規則誤攔成 admin-only。
+PUBLIC_UPLOAD = ('/api/upload_audio', '/api/upload_image', '/api/upload_text', '/api/upload_file')
 
 # 會員可寫（僅限自己房間 .mok/user/<自己帳號>/）的端點；其餘寫入端點仍限 admin
 MEMBER_WRITE = ('/api/create_file', '/api/save_file')
@@ -147,6 +149,28 @@ def _agent_ok(agent, plan, me=None):
     if '*' in arr:
         return True
     return agent in arr
+
+
+# 2026-10-25 by 凜（主人指示：會員只可讀自己房間）
+#   舊判定 _agent_ok() 放行「方案白名單內所有 agent」——vip 方案含多個 agent 時，
+#   會員即可讀取他人（含 admin 侍女）房間。改為房間歸屬判定：
+#     非 admin 僅可讀 .mok/user/<自己帳號>/ 與 agent_owners 內自己擁有的 agent。
+ROOM_INCLUDE_OWNED_AGENTS = True   # 要更嚴（只准 .mok/user/<自己>）改 False
+
+
+def _has_dotdot(rel):
+    return '..' in [x for x in str(rel or '').replace(chr(92), '/').split('/') if x]
+
+
+def _own_room_ok(agent, me):
+    a = str(agent or '').strip()
+    u = str(me or '').strip()
+    if not a or not u:
+        return False                      # 無身分 → fail-closed
+    if '/' in a or chr(92) in a or a in ('.', '..'):
+        return False
+    own = {u} if not ROOM_INCLUDE_OWNED_AGENTS else _v22_own_agents(u)
+    return a in own
 
 
 def _excluded(rel):
@@ -239,8 +263,10 @@ def _guard():
             return _deny('請先登入')
         agent = (request.args.get('agent') or '').strip()
         rel = request.args.get('path') or ''
-        if not _agent_ok(agent, ident.get('plan'), ident.get('username')):
-            return _deny('此 Agent 不在你的方案內')
+        if _has_dotdot(rel):
+            return _deny('路徑不合法')
+        if not _own_room_ok(agent, ident.get('username')):
+            return _deny('僅能讀取自己的房間')
         if _excluded(rel):
             return _deny('此路徑已永久排除')
         return None
@@ -250,9 +276,11 @@ def _guard():
         from urllib.parse import unquote
         pre = '/api/raw/' if p.startswith('/api/raw/') else '/api/file/'
         rel = unquote(p[len(pre):])
+        if _has_dotdot(rel):
+            return _deny('路徑不合法')
         agent = _room_owner(rel)
-        if not _agent_ok(agent, ident.get('plan'), ident.get('username')):
-            return _deny('此路徑不在你的方案內')
+        if not _own_room_ok(agent, ident.get('username')):
+            return _deny('僅能讀取自己的房間')
         # 只看房間內相對路徑，避免把開頭的 .mok 誤判為機密
         if _excluded(_room_rel(rel)):
             return _deny('此路徑已永久排除')
@@ -269,8 +297,10 @@ def _v2_room_tree():
     if not is_admin:
         if not ident.get('authed'):
             return {'error': 'forbidden: login required', 'tree': []}
-        if not _agent_ok(agent, ident.get('plan'), ident.get('username')):
-            return {'error': 'forbidden: agent not in your plan', 'tree': []}
+        if _has_dotdot(rel):
+            return {'error': 'forbidden: bad path', 'tree': []}
+        if not _own_room_ok(agent, ident.get('username')):
+            return {'error': 'forbidden: own room only', 'tree': []}
         if _excluded(rel):
             return {'error': 'forbidden: path excluded', 'tree': []}
     agent_root = os.path.realpath(getattr(main, 'ENV_DIR', '') or '')
@@ -426,6 +456,31 @@ def _v22_allowed(path, pages):
     return False
 
 
+# [indexPage|2026-10-20 18:36 HKT|主人指示「房間資料預設全部睇唔到，只有後台白名單貼上嘅連結先睇得到」|
+#  新增：白名單只點名一個頁面時，同目錄的資料檔（.json/.log/.py…）不再一併放行，堵「一頁＝整櫃」外洩]
+_V22_DATA_EXT = ('.json', '.jsonl', '.txt', '.md', '.csv', '.tsv', '.log', '.db', '.sqlite',
+                 '.sql', '.yaml', '.yml', '.env', '.ini', '.lock', '.bak', '.py', '.sh')
+
+
+def _v22_data_blocked(path, pages):
+    """資料檔後綴：只因「同目錄有白名單頁」而被放行時擋住。
+    本身被點名（np == e），或母目錄以 / 結尾明示開放，則照舊放行。"""
+    try:
+        if os.path.splitext(str(path))[1].lower() not in _V22_DATA_EXT:
+            return False
+        np = _v22_norm(path)
+        for e in pages or []:
+            e = _v22_norm(e)
+            if not e or e == '/':
+                continue
+            if np == e or (e.endswith('/') and np.startswith(e)):
+                return False
+        print('[報告閘v2.5] 攔下同目錄資料檔 %s' % path, flush=True)
+        return True
+    except Exception:
+        return False
+
+
 def _v22_setting(key, default=None):
     try:
         with _conn() as c:
@@ -563,10 +618,11 @@ def _v22_report_guard():
             return None
         if not strict:
             pages = _v22_pages_of_plan(ident.get('plan') or 'free') + cfg
-            if _v22_allowed(p, pages):
+            if _v22_allowed(p, pages) and not _v22_data_blocked(p, pages):
                 return None
         if not strict and _v24_perm_ok(p, ident.get('plan')):
-            return None
+            if not _v22_data_blocked(p, _v24_pages_of_level(ident.get('plan'))):
+                return None
         print('[報告閘v2.2] 會員 %s 攔下 %s' % (uname, p), flush=True)
         return _v22_deny('只能瀏覽自己 Agent 的工作報告（或方案內已開放的頁面）。')
     except Exception as e:
@@ -663,6 +719,16 @@ def _v24_perm_ok(path, plan):
     except Exception as e:
         print('[報告閘v2.4] 判定失敗: %r' % (e,), flush=True)
     return False
+
+
+def _v24_pages_of_level(plan):
+    """某會員等級在工具鍵權限矩陣中已被放行的頁面清單（供資料檔判定用）。"""
+    lvl = str(plan or 'free').strip().lower()
+    if lvl not in ('free', 'pro', 'vip'):
+        lvl = 'free'
+    pairs, perms = _v24_map()
+    return [pg for pg, key in pairs
+            if isinstance(perms.get(key), dict) and perms.get(key).get(lvl)]
 
 
 if app is not None:

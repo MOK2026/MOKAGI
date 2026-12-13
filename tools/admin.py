@@ -633,11 +633,9 @@ async def confirm_command(chat_id: str, token: str, agent_config: dict = None) -
     elif cmd_type in ("cron_add", "cron_delete"):
         from tools.cron_tool import _execute_cron_add, _execute_cron_delete
         if cmd_type == "cron_add":
-            return _execute_cron_add(args)
-        try:
-            return _execute_cron_delete(int(str(args).strip()))
-        except Exception:
-            return False, "❌ 刪除失敗：無效的任務編號。"
+            return _execute_cron_add(args, chat_id, agent_config)
+        # 2026-11-30 衍：任務名或行號一律原樣轉交（中央調度器用任務名，crontab 用行號）
+        return _execute_cron_delete(str(args).strip(), chat_id, agent_config)
     else:
         return False, "❌ 未知命令類型。"
     return success, result
@@ -1400,6 +1398,17 @@ def execute_pip_install(rest: str) -> tuple:
 # 返回:
 #   tuple (成功標誌, 結果訊息)
 # ------------------------------------------------------------------------------------ #
+def _fsize_limit_child():
+    """子進程單檔寫入上限（2026-12-07）。RLIMIT_FSIZE 由核心層硬擋，防失控 append 打爆磁碟。"""
+    try:
+        import resource
+        mb = int(os.environ.get("MOK_EXEC_MAX_FILE_MB", "8192"))
+        lim = mb * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_FSIZE, (lim, lim))
+    except Exception:
+        pass
+
+
 def execute_shell_command(command: str) -> tuple:
     # 硬閘門：重啟 mokagi 一律攔下（2026-09-29 衍）
     if _is_mokagi_restart_command(command):
@@ -1410,10 +1419,15 @@ def execute_shell_command(command: str) -> tuple:
         result = subprocess.run(
             ['bash', '-l', '-c', command],
             capture_output=True, text=True,
-            timeout=300
+            timeout=300,
+            preexec_fn=_fsize_limit_child
         )
         stdout = result.stdout.strip()
         stderr = result.stderr.strip()
+        if result.returncode in (-25, 152):
+            lim_mb = os.environ.get("MOK_EXEC_MAX_FILE_MB", "8192")
+            return False, ("❌ 命令被單檔大小護欄中止：嘗試寫入超過 %s MB 的單一檔案（SIGXFSZ）。\n"
+                           "這是防止磁碟被打爆的硬限制；若屬正常需求，請設定環境變數 MOK_EXEC_MAX_FILE_MB 提高上限。" % lim_mb)
         if result.returncode == 0:
             output = stdout if stdout else "命令執行成功（無輸出）"
             return True, f"✅ 命令執行成功\n<pre>{html.escape(output[-3000:])}</pre>"
@@ -1742,6 +1756,8 @@ async def handle_admin(args, chat_id: str = None, agent_config: Optional[Dict] =
             _ident = _session_identity() or {}
             _u = _ident.get("username")
             if not _u:
+                _u = _caller_owner()
+            if not _u:
                 return None
             _safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in str(_u)).strip("._")
             if not _safe:
@@ -1766,9 +1782,79 @@ async def handle_admin(args, chat_id: str = None, agent_config: Optional[Dict] =
         except Exception:
             pass
 
+    # ===== P0-1 / P0-2 讀取權限（2026-12-12 by 主機安全女）=====
+    # 舊：只有設了 MOK_ALLOWED_TOOLS 才檢查路徑（未設者全機可讀，V-01）；
+    #     _sensitive_deny 只在有非 admin session 時生效（cron／心跳無 session 即放行，V-02）。
+    # 新：以呼叫方 agent 的擁有者判定，無 session 亦不可繞過。
+    _owner_map_cache = {'ts': 0.0, 'map': None}
+
+    def _caller_agent_name():
+        try:
+            return (agent_config.get('MOK_AGENT_NAME') if agent_config else '') or ''
+        except Exception:
+            return ''
+
+    def _agent_owner_map():
+        '''唯讀讀 member.db 的 agent_owners（快取 60 秒）；失敗回 None。'''
+        import time as _t, glob as _glob
+        now = _t.time()
+        _c = _owner_map_cache
+        if _c['map'] is not None and (now - _c['ts']) < 60:
+            return _c['map']
+        try:
+            import sqlite3 as _sq
+            _h = (os.environ.get('MOKAGI_home') or 'mok').lstrip('.') or 'mok'
+            base = os.path.expanduser('~/.' + _h + '/frontends/mok_web')
+            _cands = sorted(_glob.glob(os.path.join(base, '會員系統_*', 'member.db')))
+            if not _cands:
+                return None
+            conn = _sq.connect('file:%s?mode=ro' % _cands[-1], uri=True, timeout=3.0)
+            try:
+                _mp = {r[0]: r[1] for r in conn.execute('SELECT agent, owner FROM agent_owners')}
+            finally:
+                conn.close()
+            _c['map'] = _mp
+            _c['ts'] = now
+            return _mp
+        except Exception:
+            return None
+
+    def _caller_owner():
+        '''呼叫方 agent 的擁有者帳號；查不到（無紀錄／DB 不可用）回 None。'''
+        _a = _caller_agent_name()
+        if not _a:
+            return None
+        _mp = _agent_owner_map()
+        if not _mp:
+            return None
+        return _mp.get(_a)
+
+    def _caller_scope():
+        '''admin = 管理員或 admin 擁有的 agent；member = 已知會員 agent；legacy = 無歸屬紀錄。'''
+        try:
+            _ident = _session_identity() or {}
+            if _ident.get('username') and _ident.get('is_admin'):
+                return 'admin'
+        except Exception:
+            pass
+        _o = _caller_owner()
+        if _o == 'admin':
+            return 'admin'
+        if _o:
+            return 'member'
+        return 'legacy'
+
+    def _caller_is_admin_privileged():
+        '''可否讀取 admin 私人區：只有 admin 身分（session 或 agent 擁有者）才可。'''
+        return _caller_scope() == 'admin'
+
+    def _session_is_non_admin():
+        '''保留舊介面：非 admin 身分 -> True（無 session 亦按 agent 擁有者判定）。'''
+        return not _caller_is_admin_privileged()
+
     def _sensitive_deny(real_path):
         """命中禁讀回錯誤訊息字串；否則回 None。"""
-        if not _session_is_non_admin():
+        if _caller_is_admin_privileged():
             return None
         for _d in _SENSITIVE_ROOM_DIRS:
             if real_path == _d or real_path.startswith(_d + os.sep):
@@ -1901,10 +1987,18 @@ async def handle_admin(args, chat_id: str = None, agent_config: Optional[Dict] =
         if not os.path.exists(real_path):
             return json.dumps({"success": False, "error_type": "file_not_found", "error_message": f"檔案不存在: {real_path}", "tool": "admin", "original_args": args}, ensure_ascii=False)
         
-        # 凜の路徑管制：檢查此 agent 是否有 MOK_ALLOWED_TOOLS 限制
+        # 凜の路徑管制（P0-1 預設生效｜2026-12-12 by 主機安全女）：
+        # admin 身分（session admin 或 agent 擁有者=admin）不受房間限制；
+        # member／legacy（查無歸屬紀錄）一律限自己房間＋_tmp＋自己會員目錄；
+        # 無 agent 身分或名稱含路徑分隔符 → 直接拒絕，避免 agent_dir 退化成 ~/.mok/agent 全樹放行。
         allowed_str = agent_config.get("MOK_ALLOWED_TOOLS", "") if agent_config else ""
-        if allowed_str:
-            agent_name = agent_config.get("MOK_AGENT_NAME", "")
+        _scope = _caller_scope()
+        if allowed_str or _scope != "admin":
+            _raw_name = (agent_config.get("MOK_AGENT_NAME", "") if agent_config else "") or ""
+            if (not _raw_name) or ("/" in _raw_name) or ("\\" in _raw_name) or (_raw_name in (".", "..")):
+                _audit_file_read(real_path, "deny", "no-agent-identity")
+                return json.dumps({"success": False, "error_type": "permission_denied", "error_message": "⛔ 凜の權限管制：未能確認你的 agent 身分（MOK_AGENT_NAME 缺失或非法），已拒絕讀取。", "tool": "admin", "original_args": args}, ensure_ascii=False)
+            agent_name = _raw_name
             mok_home = os.environ.get("MOKAGI_home", ".mok")
             agent_dir = os.path.realpath(os.path.expanduser(f"~/{mok_home}/agent/{agent_name}"))
             # 允許讀取的目錄：自己的 agent 目錄

@@ -7,6 +7,7 @@
 # 2026-09-27 卓 工具描述補上：侍女預設用自己的專屬 profile（可並行）；同 profile 並行時第二個約等 20 秒失敗
 # 2026-09-28 衍 Xvfb 逐實例獨立：DISPLAY 改用 launch env 注入（不再改全域 os.environ）；編號改確定性掃描空閒；啟動前回收 PPID=1 孤兒
 # 2026-11-20 卓 P1 拆除「第一個實例優先 :1」（跨進程看不到彼此 → 全部擠上 :1 互搶焦點）；改一律使用實例專屬 Xvfb，取號加跨進程 flock 防撞號
+# 2026-11-26 卓 加全局併發上限 3（跨進程 flock semaphore，/tmp/mok_browser_slots）：第 4 支最多等 20 秒，逾時回「忙碌」不硬開；close／啟動失敗自動回滾名額
 # 2026-09-28 衍 修正孤兒回收門檻 dn<10 → 只跳過 :0/:1（原 :2~:9 孤兒永遠清不掉）；實測已回收殘留 :2
 # ------------------------------------------------------------------------------------ #
 
@@ -478,7 +479,10 @@ def _start_xvfb(profile: str = "default") -> int:
         used = {i.get("display_num") for i in _instances.values()}
         live = _live_xvfb_displays()
         display_num = None
-        for n in range(2, 100):
+        # 2026-11-22 衍：:61-:65 是 xvfb_display.py 的固定槽位（x_daily/ws_recruit/fb_approve/
+        # fb_post/wa_auto）。若槽位一時熄機而被 browser.py 取走，ensure_display() 之後會誤用
+        # 別人的顯示器（共用焦點、隨時被帶走）→ 取號上限收窄到 60，永不碰保留區。
+        for n in range(2, 61):
             if n in used or n in live:
                 continue
             display_num = n
@@ -492,7 +496,7 @@ def _start_xvfb(profile: str = "default") -> int:
                         pass
             break
         if display_num is None:
-            raise RuntimeError("找不到可用的 Xvfb 顯示器編號（2-99 皆被佔用）")
+            raise RuntimeError("找不到可用的 Xvfb 顯示器編號（2-60 皆被佔用；61-65 為 xvfb_display 保留槽位）")
         xvfb_proc = subprocess.Popen(
             ["Xvfb", f":{display_num}", "-screen", "0", "1920x1080x24", "-ac",
              "+extension", "RANDR"],
@@ -578,9 +582,16 @@ def _set_active(profile: str):
 async def _close_instance(profile: str):
     """關閉指定 profile 的瀏覽器實例（不影響其他 profile）。"""
     global _active_profile, _last_profile, _page, _context, _browser, _playwright
-    inst = _instances.pop(profile, None)
+    inst = _instances.get(profile)
     if not inst:
         return []
+    # 2026-11-26 卓：關實例即釋放全局名額（否則開開關關會漏名額，最後永遠「忙碌」）
+    _release_global_slot(profile, inst)
+    # 2026-11-22 衍：必須在 pop 之前停 Xvfb（_stop_xvfb 是靠 _instances 取實例的）。
+    # 舊序：先 pop → _stop_xvfb 取不到 → 直接 return，Xvfb 永遠留在背景。
+    # 實測一次開關就漏一個 :N，2-60 用完之後瀏覽器工具會徹底開不了。
+    _stop_xvfb(profile)
+    _instances.pop(profile, None)
     errors = []
     for obj, name in [("page", "page"), ("context", "context"), ("browser", "browser"), ("playwright", "playwright")]:
         o = inst.get(obj)
@@ -592,7 +603,6 @@ async def _close_instance(profile: str):
                     await o.stop()
             except Exception as e:
                 errors.append(f"{name}: {e}")
-    _stop_xvfb(profile)
     if _active_profile == profile:
         _active_profile = _default_profile
         _last_profile = _default_profile
@@ -686,6 +696,18 @@ def naturalize_browser_result(user_text: str = "", raw_result: str = "", ollama_
 BROWSER_LOCK_WAIT = 10       # 等待秒數
 BROWSER_LOCK_MAX_TRIES = 3   # 最多嘗試次數
 BROWSER_LOCK_STALE = 180     # 心跳超過此秒數視為疑似逾時（僅用於訊息標註）
+
+# ==================== 全局瀏覽器併發上限（2026-11-26 主人指令）====================
+# 背景：每個 profile 各自一支 Xvfb/Chromium，並行本身無問題；但此機只有 4 vCPU，
+#       無上限並行會拖垮全機（實測 load 曾達 4.38）。故在 launch 前加「跨進程 semaphore」：
+#       全局最多 BROWSER_MAX_CONCURRENT 支同時存活（指經 browser.py 啟動者），
+#       第 N+1 支最多等 BROWSER_SLOT_WAIT 秒，逾時回報「忙碌，請稍後」而**不硬開**。
+# 實作：每個名額 = 一個 flock 檔；不用 TTL／心跳——持有進程一死，核心自動釋放，
+#       天然免疫殘留鎖（與 per-profile 鎖同一套機制，跨進程有效）。
+BROWSER_MAX_CONCURRENT = 3
+BROWSER_SLOT_WAIT = 20.0     # 第 4 支最多等 20 秒（主人指定）
+BROWSER_SLOT_POLL = 0.25     # 重試間隔（秒）
+BROWSER_SLOT_DIR = "/tmp/mok_browser_slots"
 
 
 def _browser_lock_file(profile) -> str:
@@ -813,6 +835,162 @@ async def _acquire_browser_lock(lock_file: str, holder_info: dict) -> Optional[i
         if attempt < BROWSER_LOCK_MAX_TRIES - 1:
             await asyncio.sleep(BROWSER_LOCK_WAIT)
     return None
+
+
+# ------------------------------------------------------------------------------------ #
+# 全局併發名額（跨進程 semaphore：N 個 flock 槽，最多 N 支瀏覽器同時存活）
+# 2026-11-26 卓：主人指定上限 3；第 4 支最多等 20 秒，逾時回「忙碌，請稍後」而不硬開
+# ------------------------------------------------------------------------------------ #
+
+def _slot_dir() -> str:
+    os.makedirs(BROWSER_SLOT_DIR, exist_ok=True)
+    return BROWSER_SLOT_DIR
+
+
+def _slot_path(idx: int) -> str:
+    return os.path.join(_slot_dir(), f"slot{idx}.lock")
+
+
+def _slot_write(fd: int, info: dict) -> None:
+    """只有真正搶到 flock 才寫持有者，故檔內內容一定是現任持有者。"""
+    try:
+        payload = dict(info)
+        payload["ts"] = time.time()
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    except Exception:
+        pass
+
+
+def _slot_read(idx: int) -> dict:
+    try:
+        with open(_slot_path(idx), "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        d = json.loads(raw) if raw else {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _slot_is_free(idx: int) -> bool:
+    """名額是否真的空著：以 flock 實測，不靠殘留檔案內容（避免把死進程當成忙碌）。"""
+    path = _slot_path(idx)
+    if not os.path.exists(path):
+        return True
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except Exception:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        return True
+    finally:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+def _slot_holders() -> list:
+    """目前真正被佔用的名額（給「忙碌」訊息與 status 用）。"""
+    out = []
+    for i in range(1, BROWSER_MAX_CONCURRENT + 1):
+        if _slot_is_free(i):
+            continue
+        d = _slot_read(i)
+        out.append({
+            "slot": i,
+            "agent": d.get("agent") or "?",
+            "profile": d.get("profile") or "?",
+            "pid": d.get("pid"),
+            "held_sec": (int(time.time() - float(d["ts"])) if d.get("ts") else None),
+        })
+    return out
+
+
+def _slot_holders_text() -> str:
+    hs = _slot_holders()
+    if not hs:
+        return "（讀不到持有者資訊）"
+    parts = []
+    for h in hs:
+        seg = "名額" + str(h["slot"])
+        seg += " agent=" + str(h["agent"]) + " profile=" + str(h["profile"])
+        if h.get("pid"):
+            seg += " pid=" + str(h["pid"])
+        if h.get("held_sec") is not None:
+            seg += " 已持有" + str(h["held_sec"]) + "秒"
+        parts.append(seg)
+    return "；".join(parts)
+
+
+def _try_acquire_global_slot(holder_info: dict):
+    """非阻塞搶一個名額：成功回 (fd, path)；全滿回 None。"""
+    for i in range(1, BROWSER_MAX_CONCURRENT + 1):
+        path = _slot_path(i)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+        except Exception:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            continue
+        _slot_write(fd, holder_info)
+        return fd, path
+    return None
+
+
+async def _acquire_global_slot(holder_info: dict):
+    """最多等 BROWSER_SLOT_WAIT 秒。成功回 (fd, path, waited)；逾時回 None（呼叫端不可硬開）。"""
+    t0 = time.monotonic()
+    deadline = t0 + BROWSER_SLOT_WAIT
+    while True:
+        got = _try_acquire_global_slot(holder_info)
+        if got is not None:
+            return got[0], got[1], time.monotonic() - t0
+        if time.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(BROWSER_SLOT_POLL)
+
+
+def _release_global_slot_fd(fd) -> None:
+    if fd is None:
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        os.close(fd)
+    except Exception:
+        pass
+
+
+def _release_global_slot(profile: str, inst: dict = None) -> None:
+    """釋放指定 profile 的全局名額（close 時、或 launch 中途失敗回滾時呼叫）。"""
+    inst = inst if inst is not None else (_instances.get(profile) or {})
+    fd = inst.get("global_slot_fd") if isinstance(inst, dict) else None
+    if fd is None:
+        return
+    _release_global_slot_fd(fd)
+    try:
+        inst.pop("global_slot_fd", None)
+        inst.pop("global_slot_path", None)
+    except Exception:
+        pass
 
 
 # ------------------------------------------------------------------------------------ #
@@ -1136,7 +1314,7 @@ HOME_IP_REQUIRED_DOMAINS = (
     "facebook.com", "fb.com", "fb.watch", "facebook.net", "messenger.com",
     "instagram.com", "threads.net", "threads.com", "whatsapp.com", "wa.me",
 )
-HOME_IP_PROFILE_HINTS = ("fb", "facebook", "mokagi", "insta", "ig_", "wa", "whatsapp", "threads", "meta")
+HOME_IP_PROFILE_HINTS = ("fb", "facebook", "insta", "ig_", "wa", "whatsapp", "threads", "meta")
 
 
 def _require_home_ip_for_profile(profile_name: str) -> bool:
@@ -1259,12 +1437,44 @@ async def _handle_launch(args: str) -> str:
             "action": "launch"
         }, ensure_ascii=False)
 
+    # --- 全局併發名額（跨進程）：最多 3 支同時存活；第 4 支最多等 20 秒，逾時不硬開 ---
+    _slot_info = {
+        # 本次呼叫者優先（環境變數只是最後備援：核心是單一進程，env 會蓋掉真正的呼叫者）
+        "agent": _default_profile_agent or _ctx_profile() or os.environ.get("MOK_AGENT_NAME") or "?",
+        "profile": profile_name,
+        "pid": os.getpid(),
+    }
+    _slot = await _acquire_global_slot(_slot_info)
+    if _slot is None:
+        logger.warning(
+            "browser.py: 全局併發已滿（上限 %d），profile=%s 等 %.0f 秒後回報忙碌",
+            BROWSER_MAX_CONCURRENT, profile_name, BROWSER_SLOT_WAIT,
+        )
+        return json.dumps({
+            "success": False,
+            "action": "launch",
+            "busy": True,
+            "error": (
+                "⏳ 瀏覽器忙碌，請稍後：全局同時上限 " + str(BROWSER_MAX_CONCURRENT) + " 支已滿，"
+                "已等 " + str(int(BROWSER_SLOT_WAIT)) + " 秒仍未有可用名額。"
+                "現時持有：" + _slot_holders_text()
+            ),
+            "limit": BROWSER_MAX_CONCURRENT,
+            "waited_sec": BROWSER_SLOT_WAIT,
+            "holders": _slot_holders(),
+            "hint": "可先 /browser close profile=xxx 釋放名額，或稍後再試。",
+        }, ensure_ascii=False)
+    _slot_fd, _slot_path, _slot_waited = _slot
+    if _slot_waited >= 0.5:
+        logger.info("browser.py: profile=%s 等 %.1f 秒取得全局名額", profile_name, _slot_waited)
+
     from playwright.async_api import async_playwright
 
     # 啟動該 profile 專屬 Xvfb 顯示器（多實例各自獨立，互不搶佔）
     try:
         display = _start_xvfb(profile_name)
     except RuntimeError as e:
+        _release_global_slot_fd(_slot_fd)   # 2026-11-26：啟動失敗即回滾名額
         return json.dumps({
             "success": False,
             "error": f"⚠️ Xvfb 啟動失敗：{e}",
@@ -1337,12 +1547,14 @@ async def _handle_launch(args: str) -> str:
             )
             page = await context.new_page()
     except asyncio.TimeoutError:
+        _release_global_slot_fd(_slot_fd)   # 2026-11-26：啟動失敗即回滾名額
         return json.dumps({
             "success": False,
             "error": "⚠️ 啟動 Chromium 超時（60秒）。請檢查系統資源或手動重試。",
             "action": "launch"
         }, ensure_ascii=False)
     except Exception as e:
+        _release_global_slot_fd(_slot_fd)   # 2026-11-26：啟動失敗即回滾名額
         return json.dumps({
             "success": False,
             "error": f"⚠️ 啟動 Chromium 失敗：{e}",
@@ -1358,6 +1570,8 @@ async def _handle_launch(args: str) -> str:
         "xvfb_proc": _instances.get(profile_name, {}).get("xvfb_proc"),
         "display_num": _instances.get(profile_name, {}).get("display_num"),
         "home_ip": bool(use_home_ip),
+        "global_slot_fd": _slot_fd,      # 2026-11-26：持有的全局名額（close 時釋放）
+        "global_slot_path": _slot_path,
     }
     _set_active(profile_name)
 
@@ -1617,7 +1831,14 @@ async def _handle_status(args: str = "") -> str:
     """查詢瀏覽器運行狀態（列出所有 profile 實例）"""
     clean_args, prof = _extract_profile(args)
     if not _instances:
-        return json.dumps({"success": True, "action": "status", "running": False, "instances": []}, ensure_ascii=False)
+        return json.dumps({
+            "success": True, "action": "status", "running": False, "instances": [],
+            "global_slots": {
+                "limit": BROWSER_MAX_CONCURRENT,
+                "in_use": len(_slot_holders()),
+                "holders": _slot_holders(),
+            },
+        }, ensure_ascii=False)
 
     instances = []
     target = _ctx_profile() or prof or _last_profile or _active_profile
@@ -1647,7 +1868,12 @@ async def _handle_status(args: str = "") -> str:
         "action": "status",
         "running": True,
         "active_profile": _active_profile,
-        "instances": instances
+        "instances": instances,
+        "global_slots": {
+            "limit": BROWSER_MAX_CONCURRENT,
+            "in_use": len(_slot_holders()),
+            "holders": _slot_holders(),
+        },
     }, ensure_ascii=False)
 
 _CACHE_SUBDIRS = ("Service Worker", "Cache", "Code Cache", "GPUCache",

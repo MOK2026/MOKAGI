@@ -1,4 +1,5 @@
 /* 春房間 index 美化層  by indexPage */
+/* [indexPage|20261204_0310(HK) 對話貼邊／去黃色規則已移至檔尾，確保覆蓋順序] */
 /* 載入順序：最後載入。只調視覺與版面，不新增刪除 DOM， */
 /* 不改 id、class 與任何 JS 行為。 */
 
@@ -109,8 +110,10 @@ html,body{
 }
 .message.assistant .message-bubble{ border-top-left-radius:0 !important; }
 .message.user .message-bubble{
-  background:linear-gradient(135deg,rgba(24,78,90,.86),rgba(14,46,56,.90)) !important;
-  border-color:rgba(120,210,200,.22) !important;
+  /* indexPage|20261206_0920(HK)|主人指「我發出」氣泡綠色太亮、唔一定要綠色，只需看得出分別|
+     原 rgba(24,78,90,.86)→rgba(14,46,56,.90) 青綠漸層，改中性暗板岩灰 */
+  background:linear-gradient(135deg,#333b44,#2a3138) !important;
+  border-color:rgba(255,255,255,.10) !important;
   border-top-right-radius:0 !important;
   box-shadow:inset 0 1px 0 rgba(255,255,255,.07) !important;
 }
@@ -911,3 +914,87 @@ button.mok-pill--danger{
   color:#9ae3d2 !important;
 }
 #sendBtn:active{ background:rgba(78,201,176,.26) !important; }
+/* [indexPage|手機打字多／附件多時發送鍵被頂出畫面：輸入區三層限高、可按內滾，發送鍵永不外移；鍵盤彈出時以 --mok-vh / --mok-kb-inset 收縮並抬升|20261126_0030(HK)] */
+@media (max-width: 768px) {
+  .chat-main { min-height: 0; }
+  .chat-messages { min-height: 0; }
+  .chat-input-area {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    max-height: calc(var(--mok-vh, 100dvh) * 0.72);
+    margin-bottom: calc(10px + env(safe-area-inset-bottom, 0px) + var(--mok-kb-inset, 0px)) !important;
+  }
+  .chat-input-area > .btnBox { flex: 0 0 auto !important; }
+  #chatInputWrapper {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    flex: 0 1 auto;
+  }
+  .chat-input-area .attachments-area {
+    flex: 0 1 auto;
+    min-height: 52px;
+    max-height: min(132px, calc(var(--mok-vh, 100dvh) * 0.18)) !important;
+    overflow-y: auto !important;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+  .chat-input-area textarea {
+    flex: 0 1 auto;
+    min-height: 44px;
+    max-height: min(150px, calc(var(--mok-vh, 100dvh) * 0.24)) !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain;
+  }
+}
+@media (max-width: 768px) and (max-height: 460px) {
+  .chat-input-area .attachments-area { min-height: 44px; max-height: 72px !important; }
+  .chat-input-area textarea { max-height: 60px !important; }
+}
+
+/* [indexPage|放大鍵級數徽章：手機把 .btn-label 收起後，仍看得到自己在邊一級（A+／A++）|
+   只作用於 #fontSizeBtn，不影響其他按鈕與頁面|20261126_0120(HK)] */
+#fontSizeBtn{ position:relative; }
+#fontSizeBtn[data-lvl="1"]::after,
+#fontSizeBtn[data-lvl="2"]::after{
+  content:"A+";
+  position:absolute; top:1px; right:2px;
+  font-size:9px; line-height:1.1; padding:0 2px;
+  border-radius:4px;
+  background:rgba(78,201,176,.92); color:#062b26;
+  font-weight:700; letter-spacing:0; pointer-events:none;
+}
+#fontSizeBtn[data-lvl="2"]::after{ content:"A++"; }
+/* [indexPage|原狀級也顯示 A 徽章，避免「冇徽章」被誤解成冇反應|20261126_0150(HK)] */
+#fontSizeBtn[data-lvl="0"]::after{ content:"A"; background:rgba(255,255,255,.26); color:#eafffb; }
+
+/* =============================================================
+   [indexPage|20261204_0310(HK) 主人 2026-12-04 02:25 語音兩項
+    「對話框貼翻個邊，左右只剩 5px」＋「啲字唔想要黃色，改同 [ID:] 引用
+      一樣嘅淡綠，頁面唔好太多顏色」
+    ① .chat-messages 左右 22px(桌)／12px(手機) → 5px
+    ② .message 上限 80%／92% → 100%（真正主因：AI 氣泡只用到八成寬）
+    ③ 內文粗體 #ffd479 沙黃 → #4ec9b0（與 [ID:] 引用同色）
+       斜體 #d7ba7d 淡金 → #7fd8c4（同族更淡，保留層次）
+    只覆蓋顯示值，不改 DOM／JS／權限；本段放檔尾確保覆蓋順序，
+    回退＝刪本段即完全復原。]
+   ============================================================= */
+.chat-messages{padding-left:5px !important;padding-right:5px !important;}
+#message-list .message{max-width:100% !important;}
+.md-body strong{color:#4ec9b0 !important;}
+.md-body em{color:#7fd8c4 !important;}
+@media (max-width:768px){
+  .chat-messages{padding-left:5px !important;padding-right:5px !important;}
+  #message-list .message{max-width:100% !important;}
+}
+
+
+/* idx|2026-12-04 19:15(HK)|主人：右側分隔線好難撳中、要摸幾次才拖得到|
+   手柄命中範圍 3px → 10px（左邊伸出 6px 正好覆蓋邊界），視覺仍是 2px 細線，只有 hover 才亮綠光。
+   只加闊感應區，不改任何寬度計算；手機版本來 display:none，不受影響。 */
+#right-resize-handle{ width:10px !important; left:-6px !important; background:transparent !important; box-shadow:none !important; animation:none !important; }
+#right-resize-handle:hover{ width:10px !important; left:-6px !important; box-shadow:none !important; }
+#right-resize-handle::after{ content:''; position:absolute; top:0; bottom:0; left:6px; width:2px; border-radius:2px; background:transparent; transition:background .15s ease, box-shadow .15s ease; }
+#right-resize-handle:hover::after{ background:#4ec9b0; box-shadow:0 0 10px rgba(78,201,176,.55); }

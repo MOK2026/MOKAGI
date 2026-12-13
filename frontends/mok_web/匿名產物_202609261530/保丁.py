@@ -613,6 +613,9 @@ main.mok_anon = {
     'migrate_conversations': migrate_conversations,
     'janitor_once': janitor_once, 'ip_rate_ok': ip_rate_ok,
     'cookie_name': COOKIE_NAME, 'ttl_idle': TTL_IDLE, 'ttl_max': TTL_MAX,
+    # 【2026-10-22 凜｜訪客配額修正】對外暴露 cookie 解析（含 HMAC 簽章驗證，不繞過任何檢查）。
+    # 原因：本補丁的 before_request 在「Plans後台v2」之後才註冊，配額檢查階段 g._anon_sid 仍未設定。
+    'sid_from_cookie': _sid_from_cookie,
 }
 
 _LOG('loaded: root=%s  quota=%dMB/%d files  ttl idle=%dm max=%dh  total=%dGB'
